@@ -80,6 +80,13 @@ explain in an interview (auth, row-level security, quotas, migration from flat f
 - **Sample runs** (owner's decision): a handful of finished runs the admin marks as samples. Every signed-in user
   (including guests) can open them read-only; cleanup never deletes them. A recruiter sees good output in seconds even
   when the day's demo budget is spent.
+- **Featured sample with replay** (owner's decision): admin picks one sample as *featured* (intended: "Attention Is
+  All You Need", run by the owner). When a demo guest arrives and their limit or the global demo cap is already
+  reached, the board opens the featured sample automatically in the main window with a banner ("Today's demo runs are
+  used up — here is a finished run on 'Attention Is All You Need'"). It first **replays** the run's recorded progress
+  steps (fetch → ledger → draft → check …) sped up to roughly 15–20 s, with a "Skip to result" button, then shows
+  the finished draft, ledger and flags exactly as a live run would. No model is called; it costs nothing and works
+  with the budget at zero. A guest can also start the replay from the samples list at any time *(my call)*.
 
 ### Roles and what each can do
 
@@ -103,7 +110,8 @@ All tables have RLS enabled. Policy pattern: a user may select/insert/update row
 - `runs` — `session_id` (pk, the existing id), `user_id`, `is_sample` (bool; admin-only to set; readable by every
   signed-in user, read-only for non-owners), `kind` (`run|redraft`), `parent_session_id` (redraft lineage),
   `status`, `title`, `source`, `language`, `platforms`, `request` (jsonb, today's request sidecar), `output` (jsonb,
-  `AgentOutput`), `card` (jsonb, today's card sidecar), `created_at`, `finished_at`, `channel` (`board|mcp`).
+  `AgentOutput`), `card` (jsonb, today's card sidecar), `created_at`, `finished_at`, `channel` (`board|mcp`), `progress` (jsonb: the `ProgressEvent`s the run emitted,
+  with timestamps, recorded for every run — needed for replay and handy for debugging).
 - `reviews` — per run and platform: the human's decisions on flagged sentences and the edited text; upserted.
   Replaces `outputs/reviews/*.txt` (`/api/save` writes here; a download of the text stays available).
 - `conversations` — per run: the message list (jsonb), upserted after each turn. Survives a redraft the same way it does
@@ -111,7 +119,8 @@ All tables have RLS enabled. Policy pattern: a user may select/insert/update row
 - `feedback` — thumb / rating / comment per run, written in addition to the existing Langfuse score.
 - `usage_events` — `user_id`, `kind` (`run|redraft|image|converse|revise`), `session_id`, `created_at`. The quota
   source of truth.
-- `app_settings` — single row: models per role, search sources, image settings. Replaces writes to
+- `app_settings` — single row: models per role, search sources, image settings, global demo cap,
+  `featured_sample_session_id`. Replaces writes to
   `config/config.yaml` on hosted runs; admin-only write. Reading order: `app_settings` row if present, else
   `config.yaml`, else env (keeps today's precedence otherwise).
 
