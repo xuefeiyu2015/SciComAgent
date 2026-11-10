@@ -10,9 +10,17 @@ from tests.store_contract import *  # noqa: F403 — the contract's test functio
 from tests.store_contract import make_run
 
 
+NAMES = ["alice", "bob", "g1", "g2", "g_old", "g_new", "m_old", "nobody"]
+
+
 @pytest.fixture
 def store():
     return MemoryStore()
+
+
+@pytest.fixture
+def ids():
+    return {n: n for n in NAMES}
 
 
 def test_unavailable_store_raises():

@@ -19,9 +19,11 @@ dependencies = [
     "pillow>=12.3.0",
     "pydantic>=2.13.4",
     "pydantic-settings>=2.14.2",
+    "pyjwt[crypto]>=2.9",
     "pymupdf>=1.27.2.3",
     "python-dotenv>=1.2.2",
     "pyyaml>=6.0.3",
+    "supabase>=2.10",
     "trafilatura>=2.1.0",
 ]
 
@@ -30,3 +32,9 @@ dev = [
     "pytest>=9.1.1",
     "ruff>=0.15.18",
 ]
+
+[tool.pytest.ini_options]
+markers = [
+    "supabase: needs a real Supabase project (SUPABASE_TEST_* env); deselected by default",
+]
+addopts = "-m 'not supabase'"
