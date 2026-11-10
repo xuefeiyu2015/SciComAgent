@@ -43,13 +43,46 @@ _ENV_PATH = _REPO_ROOT / ".env"
 load_dotenv(_ENV_PATH)
 
 
+# Settings stored in the database (app_settings), laid over the YAML. The
+# hosted app keeps its model and search choices there, because Railway's disk
+# — and so config/config.yaml — is wiped on every redeploy.
+_OVERLAY: dict[str, Any] = {}
+
+
+def _merge(base: dict[str, Any], top: dict[str, Any]) -> dict[str, Any]:
+    """`top` laid over `base`, recursively for nested mappings."""
+    merged = dict(base)
+    for key, value in top.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def read_yaml(path: Path) -> dict[str, Any]:
+    """One YAML config file, or {} when it does not exist."""
+    if not path.exists():
+        return {}
+    with path.open(encoding="utf-8") as fh:
+        return yaml.safe_load(fh) or {}
+
+
 @lru_cache(maxsize=1)
 def _load_config() -> dict[str, Any]:
-    """Read config/config.yaml once. Missing file -> empty config (env-only)."""
-    if not _CONFIG_PATH.exists():
-        return {}
-    with _CONFIG_PATH.open(encoding="utf-8") as fh:
-        return yaml.safe_load(fh) or {}
+    """config/config.yaml with the database overlay on top. Missing file -> overlay only."""
+    return _merge(read_yaml(_CONFIG_PATH), _OVERLAY)
+
+
+def set_overlay(values: dict[str, Any]) -> None:
+    """Replace the database settings laid over the YAML, and drop the cache."""
+    global _OVERLAY
+    _OVERLAY = dict(values or {})
+    _load_config.cache_clear()
+
+
+def overlay() -> dict[str, Any]:
+    return dict(_OVERLAY)
 
 
 def reload_config() -> None:

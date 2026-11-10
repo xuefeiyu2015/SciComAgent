@@ -72,9 +72,9 @@ def isolated_config(tmp_path, monkeypatch):
     config_dir.mkdir(exist_ok=True)
     scratch = config_dir / "config.yaml"
     monkeypatch.setattr(config_loader, "_CONFIG_PATH", scratch)
-    config_loader.reload_config()
+    config_loader.set_overlay({})  # database settings never leak between tests
     yield scratch
-    config_loader.reload_config()
+    config_loader.set_overlay({})
 
 
 @pytest.fixture

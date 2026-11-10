@@ -47,7 +47,8 @@ from starlette.staticfiles import StaticFiles  # noqa: E402
 
 from webui import auth  # noqa: E402
 
-from api import jobs, outbox, quota, settings  # noqa: E402
+from api import admin, config_loader, jobs, outbox, quota, settings  # noqa: E402
+from api.identity import Role  # noqa: E402
 from api.ownership import can_act, can_read  # noqa: E402
 from api.run_assets import image_location  # noqa: E402
 from api.store import ReviewRecord, StoreUnavailable, UsageKind, get_store  # noqa: E402
@@ -846,6 +847,69 @@ async def verify(request: Request) -> JSONResponse:
 
 # --- app ----------------------------------------------------------------------
 
+# --- admin ------------------------------------------------------------------------
+# Every admin route answers 404 to anyone else, so their existence is not advertised.
+
+def _usage_map(raw: Any) -> dict[UsageKind, int | None]:
+    if not isinstance(raw, dict):
+        raise _HttpError(400, "expected an object of limits like {\"run\": 5}")
+    out: dict[UsageKind, int | None] = {}
+    for key, value in raw.items():
+        try:
+            out[UsageKind(key)] = None if value is None else int(value)
+        except (ValueError, TypeError) as err:
+            raise _HttpError(400, f"bad limit {key!r}: {value!r}") from err
+    return out
+
+
+@_endpoint
+async def admin_users(request: Request) -> JSONResponse:
+    _require_admin(request)
+    return JSONResponse({"users": await run_in_threadpool(admin.list_users)})
+
+
+@_endpoint
+async def admin_update_user(request: Request) -> JSONResponse:
+    _require_admin(request)
+    body = await _json_body(request)
+    role = _enum(Role, body["role"], "role") if body.get("role") else None
+    limits = _usage_map(body["limits"]) if "limits" in body else None
+    try:
+        profile = await run_in_threadpool(
+            admin.update_user, request.path_params["user_id"], role, limits
+        )
+    except LookupError as err:
+        raise _HttpError(404, str(err)) from err
+    except ValueError as err:
+        raise _HttpError(400, str(err)) from err
+    return JSONResponse(profile.model_dump(mode="json"))
+
+
+@_endpoint
+async def admin_samples(request: Request) -> JSONResponse:
+    _require_admin(request)
+    body = await _json_body(request)
+    session_id = str(body.get("session_id", "")).strip()
+    try:
+        await run_in_threadpool(
+            admin.set_sample, session_id, bool(body.get("sample")), bool(body.get("featured"))
+        )
+    except LookupError as err:
+        raise _HttpError(404, str(err)) from err
+    return JSONResponse({"ok": True, "featured_sample": await run_in_threadpool(quota.featured_sample)})
+
+
+@_endpoint
+async def admin_demo_cap(request: Request) -> JSONResponse:
+    _require_admin(request)
+    if request.method == "POST":
+        values = {k: v for k, v in _usage_map(await _json_body(request)).items() if v is not None}
+        cap = await run_in_threadpool(admin.set_demo_cap, values)
+    else:
+        cap = await run_in_threadpool(admin.get_demo_cap)
+    return JSONResponse({k.value: v for k, v in cap.items()})
+
+
 class _RevalidatingStatic(StaticFiles):
     """Serve the page assets with `no-cache`.
 
@@ -882,6 +946,10 @@ routes = [
     Route("/api/settings/sources", write_sources, methods=["POST"]),
     Route("/api/settings/verify", verify, methods=["POST"]),
     Route("/api/me", me),
+    Route("/api/admin/users", admin_users),
+    Route("/api/admin/users/{user_id}", admin_update_user, methods=["POST"]),
+    Route("/api/admin/samples", admin_samples, methods=["POST"]),
+    Route("/api/admin/demo-cap", admin_demo_cap, methods=["GET", "POST"]),
     Route("/api/conversation", save_conversation, methods=["POST"]),
     Route("/api/run/{session_id}/review", run_review),
     Route("/api/run/{session_id}/conversation", run_conversation),
@@ -915,8 +983,17 @@ def _sync_outbox_forever(stop: threading.Event) -> None:
             return
 
 
+def _load_settings_overlay() -> None:
+    """Model and search settings saved in the database win over the YAML."""
+    try:
+        config_loader.set_overlay(get_store().read_app_settings())
+    except StoreUnavailable as err:
+        _log.warning("could not load settings from the database (%s); using the YAML", err)
+
+
 @contextlib.asynccontextmanager
 async def _lifespan(app: Starlette):
+    await run_in_threadpool(_load_settings_overlay)
     stop = threading.Event()
     worker = threading.Thread(
         target=_sync_outbox_forever, args=(stop,), name="outbox-sync", daemon=True
