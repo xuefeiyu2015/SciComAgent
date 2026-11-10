@@ -7,7 +7,7 @@ THIN wrapper only, exactly like /mcp_server: every route marshals JSON into an
 Bound to LOOPBACK by default and deliberately so — these routes write the repo
 `.env`, read local files, and spend the operator's API budget. On any other
 address (HOST/PORT from the environment, e.g. hosted on Railway) every /api and
-/images route sits behind the access gate in webui/access.py.
+/images route needs a signed-in Supabase user (webui/auth.py).
 
 The pages themselves live in ../frontend (served by Vercel when hosted). When
 that folder is next to this one — a local checkout — this server serves them
@@ -42,7 +42,7 @@ from starlette.responses import FileResponse, JSONResponse, Response  # noqa: E4
 from starlette.routing import Mount, Route  # noqa: E402
 from starlette.staticfiles import StaticFiles  # noqa: E402
 
-from webui import access  # noqa: E402
+from webui import auth  # noqa: E402
 
 from api import jobs, settings  # noqa: E402
 from api.check import check_faithfulness  # noqa: E402
@@ -51,7 +51,7 @@ from api.feedback import record_feedback  # noqa: E402
 from api.config_loader import ROLES, capabilities  # noqa: E402
 from api.highlight import locate_flags, locate_hedged  # noqa: E402
 from api.history import list_runs, list_samples  # noqa: E402
-from api.identity import Role, User  # noqa: E402
+from api.identity import User  # noqa: E402
 from api.manifest import load_manifest  # noqa: E402
 from api.providers import (  # noqa: E402
     forget_models,
@@ -105,14 +105,11 @@ _PORT = int(os.environ.get("PORT", "8080"))
 
 # --- who is calling -------------------------------------------------------------
 
-# Until sign-in lands (webui/auth.py), every board request acts as one local
-# admin. The auth middleware puts the signed-in User on the scope; this helper
-# is the one place routes read it from.
-_LOCAL_OWNER = User(id="local", email="", role=Role.admin)
-
+# The auth middleware (webui/auth.py) puts the signed-in User on every guarded
+# request; this is the one place routes read it from.
 
 def _owner(request: Request) -> User:
-    return request.scope.get("user") or _LOCAL_OWNER
+    return auth.current_user(request)
 
 
 # --- error handling -----------------------------------------------------------
@@ -191,8 +188,20 @@ async def index(request: Request) -> FileResponse:
 
 
 async def frontend_config(request: Request) -> Response:
-    """Served same-origin here, so the pages call this server's own /api."""
-    return Response("globalThis.SCICOM_API_BASE = '';\n", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
+    """Served same-origin here, so the pages call this server's own /api.
+
+    Also hands the page the PUBLIC sign-in settings from this server's env
+    (the anon key and Turnstile site key are public by design). The
+    service-role key is never written here.
+    """
+    values = {
+        "SCICOM_API_BASE": "",
+        "SCICOM_SUPABASE_URL": os.environ.get("SUPABASE_URL", ""),
+        "SCICOM_SUPABASE_ANON_KEY": os.environ.get("SUPABASE_ANON_KEY", ""),
+        "SCICOM_TURNSTILE_SITE_KEY": os.environ.get("TURNSTILE_SITE_KEY", ""),
+    }
+    body = "".join(f"globalThis.{k} = {json.dumps(v)};\n" for k, v in values.items())
+    return Response(body, media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
 
 @_endpoint
@@ -693,8 +702,7 @@ class _RevalidatingStatic(StaticFiles):
 
 
 routes = [
-    *access.routes,
-    access.session_route(_HOST),
+    *auth.routes,
     Route("/api/agent", agent),
     Route("/api/upload", upload, methods=["POST"]),
     Route("/api/generate", generate, methods=["POST"]),
@@ -716,8 +724,8 @@ routes = [
     # Serves outputs/images/<session_id>/<file>.png so the board can show what
     # api/assets.py wrote. Containment (no path outside outputs/images/, no
     # `..`/absolute/symlink escape) comes entirely from StaticFiles itself —
-    # the same mechanism that already protects /static — plus the access gate
-    # (webui/access.py) on any non-loopback address. No hand-rolled path
+    # the same mechanism that already protects /static — plus sign-in
+    # (webui/auth.py). No hand-rolled path
     # joining happens here or anywhere else in this module.
     Mount("/images", _RevalidatingStatic(directory=str(_IMAGES_DIR)), name="images"),
 ]
@@ -730,7 +738,7 @@ if _FRONTEND_DIR.is_dir():
         Mount("/static", _RevalidatingStatic(directory=str(_STATIC_DIR)), name="static"),
     ]
 
-app = Starlette(routes=routes, middleware=access.middleware(_HOST))
+app = Starlette(routes=routes, middleware=auth.middleware())
 
 
 def main() -> None:

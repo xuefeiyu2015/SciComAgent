@@ -17,6 +17,8 @@ from pathlib import Path
 import pytest
 from starlette.testclient import TestClient
 
+from tests.conftest import MEMBER, auth_headers
+
 from api.schema import (
     AgentInput,
     AgentOutput,
@@ -69,7 +71,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(webui, "_UPLOAD_DIR", tmp_path / "uploads")
     monkeypatch.setattr(webui, "_REVIEW_DIR", tmp_path / "reviews")
     monkeypatch.setattr(webui.settings, "drafter_reviewer_distinct", lambda: True)
-    with TestClient(webui.app) as test_client:
+    with TestClient(webui.app, headers=auth_headers()) as test_client:
         yield test_client
 
 
@@ -389,7 +391,7 @@ def test_history_lists_past_runs(client, monkeypatch):
     from tests.store_contract import make_run
 
     get_store().save_run(make_run(
-        "j_hist_1", "local", 0.0, output=_RESULT.model_dump(mode="json"),
+        "j_hist_1", MEMBER.id, 0.0, output=_RESULT.model_dump(mode="json"),
     ))
 
     runs = client.get("/api/history").json()["runs"]
@@ -602,7 +604,7 @@ def images_client(tmp_path, monkeypatch):
     root.mkdir(parents=True)
     monkeypatch.setattr(mount.app, "directory", str(root))
     monkeypatch.setattr(mount.app, "all_directories", [str(root)])
-    with TestClient(webui.app) as test_client:
+    with TestClient(webui.app, headers=auth_headers()) as test_client:
         yield test_client, root
 
 

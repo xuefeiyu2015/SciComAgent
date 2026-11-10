@@ -179,3 +179,31 @@ def admin_user():
 @pytest.fixture
 def demo_user():
     return DEMO
+
+
+# --- signed-in callers ------------------------------------------------------------
+# A fake token verifier: "tok-<role>" is a valid token for that role's user.
+
+@pytest.fixture(autouse=True)
+def _fake_tokens():
+    import time as _time
+
+    from api import identity
+
+    def verify(token: str) -> dict:
+        role = token.removeprefix("tok-")
+        user = USERS.get(role)
+        if not token.startswith("tok-") or user is None:
+            raise identity.InvalidToken("bad token")
+        return {
+            "sub": user.id, "email": user.email, "is_anonymous": user.is_anonymous,
+            "exp": _time.time() + 3600,
+        }
+
+    identity.set_verifier(verify)
+    yield
+    identity.set_verifier(None)
+
+
+def auth_headers(role: str = "member") -> dict:
+    return {"Authorization": f"Bearer tok-{role}"}
