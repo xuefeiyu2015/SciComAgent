@@ -104,8 +104,9 @@ from jsDelivr, Cloudflare Turnstile, GitHub Actions.
     `get_conversation(session_id: str) -> list[dict] | None`;
     `save_feedback(session_id: str, user_id: str, payload: dict) -> None`;
     `try_charge(user_id: str, kind: UsageKind, n: int, limit: int | None, since: float, session_id: str | None,
-    demo_cap: int | None = None) -> bool` (atomically: count `kind` usage for user since `since` (+ all demo users when
-    `demo_cap` given); if count+n exceeds a non-None limit/cap, record nothing and return False; else record n events);
+    demo_cap: int | None = None, cap_since: float | None = None) -> bool` (atomically: count the user's `kind` usage
+    since `since` and, when `demo_cap` is given, all demo users' `kind` usage since `cap_since`; if either count + n
+    exceeds its non-None limit, record nothing and return False; else record n events);
     `usage_since(user_id: str | None, since: float, demo_only: bool = False) -> dict[UsageKind, int]`;
     `get_profile(user_id: str) -> Profile | None`; `list_profiles() -> list[Profile]`;
     `update_profile(user_id: str, **fields) -> Profile`;
@@ -142,7 +143,7 @@ from jsDelivr, Cloudflare Turnstile, GitHub Actions.
   `conversations` (pk `session_id`), `feedback`, `usage_events` (`user_id, kind, n, session_id, is_demo, created_at`),
   `app_settings` (single row, `id = 1`, `values jsonb`). Private buckets `images`, `uploads`.
 - SQL function `public.try_charge(p_user uuid, p_kind text, p_n int, p_limit int, p_since timestamptz,
-  p_session text, p_demo_cap int) returns boolean` — does the check and insert in one statement under
+  p_session text, p_demo_cap int, p_cap_since timestamptz) returns boolean` — does the check and insert in one statement under
   `pg_advisory_xact_lock(hashtext(p_kind))` so concurrent calls serialize. Used by `SupabaseStore.try_charge`.
 
 - [ ] **Step 1: Write the migration.** Trigger `handle_new_user` after insert on `auth.users`: role = `demo` if
@@ -291,7 +292,7 @@ from jsDelivr, Cloudflare Turnstile, GitHub Actions.
   profile → `pending`).
 - Produces (`webui/auth.py`): `middleware() -> list[Middleware]` (CORS with `allow_headers=["Content-Type",
   "Authorization"]`, credentials on, origins from `SCICOM_FRONTEND_ORIGINS`, then `_Auth`); `current_user(request)
-  -> User` (from `request.scope["user"]`); `require_admin(request) -> User` (raises 404-style `_HttpError` caller-side);
+  -> User` (from `request.scope["user"]`);
   routes `POST /api/auth/session` (bearer → sets `scicom_session` cookie, HttpOnly, SameSite=Lax, Secure on https,
   max-age = token exp − now) and `POST /api/auth/logout` (clears it).
   Open paths: `/`, `/board`, `/static/*`, `/api/strings`, `/api/auth/session`, `/health`.
@@ -308,7 +309,8 @@ from jsDelivr, Cloudflare Turnstile, GitHub Actions.
 ### Task 8: Routes become per-user
 
 **Files:**
-- Modify: `backend/webui/app.py`, `backend/tests/test_webui.py` (use `client_as`)
+- Modify: `backend/webui/app.py`, `backend/api/jobs.py` (image charging, `upload_images` call),
+  `backend/tests/test_webui.py` (use `client_as`)
 - Create: `backend/api/uploads.py`, `backend/api/run_assets.py`
 - Test: `backend/tests/test_webui_accounts.py`
 
@@ -324,9 +326,9 @@ from jsDelivr, Cloudflare Turnstile, GitHub Actions.
     `call` otherwise); `QuotaRefusal` → 429 `{"error", "code": "quota_exceeded", "message_en", "message_zh",
     "featured_sample"}`; `StoreUnavailable` on pre-flight → 503 `{"error": "The database is unreachable, so nothing was
     started and nothing was charged. Try again in a minute.", "code": "store_unavailable"}`.
-    Images: before a run with images on, `quota.charge(user, image, n=0)` is not used — instead the job charges each
-    image as it is produced (`jobs._chain_images` calls `quota.charge(owner, image, len(new_images))`; a refusal there
-    skips images with an `image_error` notice, the draft still stands).
+    Images are charged by the job, not the route: `jobs._chain_images` and `illustrate_session` call
+    `quota.charge(owner, UsageKind.image, n)` for the n images about to be generated; a refusal skips images with an
+    `image_error` notice carrying the refusal message, and the draft still stands.
   - `job_status`, `job_result`: `can_read` else 404. `redraft`, `revise`, `converse`, `illustrate`: `can_act` else 404.
   - `history`: own runs; `?everyone=1` for admin; response adds `samples: [...]`.
   - `save`: writes `ReviewRecord` per platform (body adds `decisions`), still returns the plain text for download;
