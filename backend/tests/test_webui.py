@@ -103,7 +103,7 @@ def test_upload_rejects_an_oversize_file(client, monkeypatch):
 # --- generate -----------------------------------------------------------------
 
 def test_generate_starts_a_job_and_returns_its_session_id(client, monkeypatch):
-    monkeypatch.setattr(webui.jobs, "start", lambda inp: "j_test_1")
+    monkeypatch.setattr(webui.jobs, "start", lambda inp, **kw: "j_test_1")
 
     resp = client.post("/api/generate", json=_GENERATE)
 
@@ -114,7 +114,7 @@ def test_generate_starts_a_job_and_returns_its_session_id(client, monkeypatch):
 def test_generate_is_blocked_when_drafter_and_reviewer_are_the_same(client, monkeypatch):
     monkeypatch.setattr(webui.settings, "drafter_reviewer_distinct", lambda: False)
     started = []
-    monkeypatch.setattr(webui.jobs, "start", lambda inp: started.append(inp) or "j")
+    monkeypatch.setattr(webui.jobs, "start", lambda inp, **kw: started.append(inp) or "j")
 
     resp = client.post("/api/generate", json=_GENERATE)
 
@@ -124,7 +124,7 @@ def test_generate_is_blocked_when_drafter_and_reviewer_are_the_same(client, monk
 
 
 def test_generate_rejects_an_out_of_range_dial(client, monkeypatch):
-    monkeypatch.setattr(webui.jobs, "start", lambda inp: "j")
+    monkeypatch.setattr(webui.jobs, "start", lambda inp, **kw: "j")
 
     resp = client.post("/api/generate", json={**_GENERATE, "liveliness": 9})
 
@@ -385,12 +385,12 @@ def test_the_board_keeps_its_own_address(client):
 
 
 def test_history_lists_past_runs(client, monkeypatch):
-    from api import jobs as jobs_module
+    from api.store import get_store
+    from tests.store_contract import make_run
 
-    jobs_module.jobs_dir().mkdir(parents=True, exist_ok=True)
-    (jobs_module.jobs_dir() / "j_hist_1.json").write_text(
-        _RESULT.model_dump_json(), encoding="utf-8"
-    )
+    get_store().save_run(make_run(
+        "j_hist_1", "local", 0.0, output=_RESULT.model_dump(mode="json"),
+    ))
 
     runs = client.get("/api/history").json()["runs"]
 
@@ -501,7 +501,7 @@ def test_redraft_starts_a_new_run_and_returns_its_id(client, monkeypatch):
     seen = {}
     monkeypatch.setattr(
         webui.jobs, "start_redraft",
-        lambda sid, changes, restate=False: seen.update(sid=sid, changes=changes) or "j_a_2",
+        lambda sid, changes, restate=False, **kw: seen.update(sid=sid, changes=changes) or "j_a_2",
     )
 
     body = client.post(
@@ -513,7 +513,7 @@ def test_redraft_starts_a_new_run_and_returns_its_id(client, monkeypatch):
 
 
 def test_redrafting_a_run_that_is_gone_is_a_404(client, monkeypatch):
-    def lost(sid, changes, restate=False):
+    def lost(sid, changes, restate=False, **kw):
         raise LookupError("No such job: call generate again.")
 
     monkeypatch.setattr(webui.jobs, "start_redraft", lost)
@@ -525,7 +525,7 @@ def test_redrafting_a_run_that_is_gone_is_a_404(client, monkeypatch):
 
 
 def test_redrafting_nothing_is_a_400(client, monkeypatch):
-    def nothing(sid, changes, restate=False):
+    def nothing(sid, changes, restate=False, **kw):
         raise ValueError("nothing to redraft")
 
     monkeypatch.setattr(webui.jobs, "start_redraft", nothing)
@@ -1127,7 +1127,7 @@ def test_a_chosen_images_value_reaches_agent_input(mode, client, monkeypatch):
     assert posted["images"] == mode
 
     seen = []
-    monkeypatch.setattr(webui.jobs, "start", lambda inp: seen.append(inp) or "j")
+    monkeypatch.setattr(webui.jobs, "start", lambda inp, **kw: seen.append(inp) or "j")
     resp = client.post("/api/generate", json=posted)
 
     assert resp.status_code == 200
@@ -1149,7 +1149,7 @@ def test_choosing_off_posts_exactly_what_the_board_posted_before(client, monkeyp
     }, separators=(",", ":"))
 
     seen = []
-    monkeypatch.setattr(webui.jobs, "start", lambda inp: seen.append(inp) or "j")
+    monkeypatch.setattr(webui.jobs, "start", lambda inp, **kw: seen.append(inp) or "j")
     resp = client.post("/api/generate", json=json.loads(body))
 
     assert resp.status_code == 200
@@ -1171,7 +1171,7 @@ def test_the_redraft_slip_carries_the_images_dial_into_the_changes(client, monke
     seen = []
     monkeypatch.setattr(
         webui.jobs, "start_redraft",
-        lambda session_id, changes, allow_restate: seen.append(changes) or "j2",
+        lambda session_id, changes, allow_restate, **kw: seen.append(changes) or "j2",
     )
     resp = client.post("/api/redraft", json=posted)
 

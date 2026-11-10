@@ -90,14 +90,18 @@ def callbacks(role: str) -> list[Any]:
 # --- runs ---------------------------------------------------------------------
 
 @contextmanager
-def job_trace(session_id: str, kind: str, inp: AgentInput | None = None) -> Iterator[None]:
+def job_trace(
+    session_id: str, kind: str, inp: AgentInput | None = None, user_id: str | None = None
+) -> Iterator[None]:
     """Open one trace around a background job; a no-op when telemetry is off.
 
     The trace carries `session_id` as its Langfuse Session, so a run and every
-    score on it (quality, user feedback) are grouped together. The body's own
-    exceptions propagate unchanged; only telemetry's own failures are swallowed.
+    score on it (quality, user feedback) are grouped together, and `user_id`
+    as its Langfuse User, so cost per account can be read in Langfuse. The
+    body's own exceptions propagate unchanged; only telemetry's own failures
+    are swallowed.
     """
-    stack = _open_trace(session_id, kind, inp) if enabled() else None
+    stack = _open_trace(session_id, kind, inp, user_id) if enabled() else None
     try:
         yield
     finally:
@@ -105,7 +109,9 @@ def job_trace(session_id: str, kind: str, inp: AgentInput | None = None) -> Iter
             _close_trace(stack)
 
 
-def _open_trace(session_id: str, kind: str, inp: AgentInput | None) -> ExitStack | None:
+def _open_trace(
+    session_id: str, kind: str, inp: AgentInput | None, user_id: str | None = None
+) -> ExitStack | None:
     """Enter the root observation and propagate the trace attributes.
 
     `propagate_attributes` stamps session_id / tags / metadata onto every span
@@ -118,6 +124,7 @@ def _open_trace(session_id: str, kind: str, inp: AgentInput | None) -> ExitStack
 
         client = _client()
         stack.enter_context(propagate_attributes(
+            user_id=user_id or None,
             session_id=session_id,
             trace_name=f"scicomm.{kind}",
             tags=_trace_tags(kind, inp),

@@ -50,7 +50,8 @@ from api.converse import converse  # noqa: E402
 from api.feedback import record_feedback  # noqa: E402
 from api.config_loader import ROLES, capabilities  # noqa: E402
 from api.highlight import locate_flags, locate_hedged  # noqa: E402
-from api.history import list_runs  # noqa: E402
+from api.history import list_runs, list_samples  # noqa: E402
+from api.identity import Role, User  # noqa: E402
 from api.manifest import load_manifest  # noqa: E402
 from api.providers import (  # noqa: E402
     forget_models,
@@ -100,6 +101,18 @@ _SAFE_NAME_RE = re.compile(r"[^0-9A-Za-z._一-鿿-]+")
 
 _HOST = os.environ.get("HOST", "127.0.0.1")
 _PORT = int(os.environ.get("PORT", "8080"))
+
+
+# --- who is calling -------------------------------------------------------------
+
+# Until sign-in lands (webui/auth.py), every board request acts as one local
+# admin. The auth middleware puts the signed-in User on the scope; this helper
+# is the one place routes read it from.
+_LOCAL_OWNER = User(id="local", email="", role=Role.admin)
+
+
+def _owner(request: Request) -> User:
+    return request.scope.get("user") or _LOCAL_OWNER
 
 
 # --- error handling -----------------------------------------------------------
@@ -236,7 +249,7 @@ async def generate(request: Request) -> JSONResponse:
             "reviewer in the sidebar before drafting.",
         )
 
-    return JSONResponse({"session_id": jobs.start(inp)})
+    return JSONResponse({"session_id": jobs.start(inp, owner=_owner(request))})
 
 
 @_endpoint
@@ -269,7 +282,9 @@ async def redraft_route(request: Request) -> JSONResponse:
 
     try:
         return JSONResponse(
-            {"session_id": jobs.start_redraft(session_id, changes, allow_restate)}
+            {"session_id": jobs.start_redraft(
+                session_id, changes, allow_restate, owner=_owner(request)
+            )}
         )
     except LookupError as err:
         raise _HttpError(404, str(err)) from err
@@ -572,17 +587,22 @@ async def feedback_route(request: Request) -> JSONResponse:
 async def history(request: Request) -> JSONResponse:
     """Past runs, newest first — the rail's way back to earlier work.
 
-    A view over the mirrors api.jobs already writes; reopening one needs no new
-    route, since `/api/job/{id}/result` serves a mirrored run with its spans.
-    There is deliberately no delete route: pruning removes the operator's own
-    files and belongs in a script they run, not behind a URL anything on
-    localhost could reach.
+    The caller's own runs (admin: `?everyone=1` for all), plus the shared
+    sample runs. Reopening one needs no new route: `/api/job/{id}/result`
+    serves a stored run with its spans.
     """
     try:
         limit = max(1, min(int(request.query_params.get("limit", 50)), 200))
     except ValueError:
         limit = 50
-    return JSONResponse({"runs": [r.model_dump(mode="json") for r in list_runs(limit)]})
+    everyone = request.query_params.get("everyone") in {"1", "true"}
+    user = _owner(request)
+    runs = await run_in_threadpool(list_runs, user, limit, everyone)
+    samples = await run_in_threadpool(list_samples)
+    return JSONResponse({
+        "runs": [r.model_dump(mode="json") for r in runs],
+        "samples": [r.model_dump(mode="json") for r in samples],
+    })
 
 
 @_endpoint

@@ -13,10 +13,13 @@ sound because one uvicorn process serves every request, and because the
 
 Two honesty guarantees, since in-process state can always be lost:
 
-- Finished results are mirrored to ``outputs/jobs/<session_id>.json``, so a
-  restart does not destroy work the caller has not collected yet. The mirror is
-  best effort: the platform filesystem may be ephemeral or read-only, and a
-  failed write must never sink a completed job.
+- Every run is saved through `api.store` with its owner: a `running` row when it
+  starts, the full result (request, card, output, recorded progress) when it
+  finishes. A restart therefore loses nothing a caller has not collected. If
+  the database is unreachable when a run STARTS, the run is refused
+  (`StoreUnavailable`) before any money is spent; if it is unreachable when a
+  run FINISHES, the result goes to `api.outbox` and carries a `saved_locally`
+  notice — it is never silently dropped.
 - Every id carries a per-process instance tag. An id from another instance (or
   a previous life of this one) is reported as ``lost`` with a message saying
   so, rather than as a baffling "unknown session".
@@ -32,7 +35,6 @@ redraft is itself redraftable.
 
 from __future__ import annotations
 
-import json
 import logging
 import threading
 import time
@@ -40,9 +42,9 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from pathlib import Path
 
-from api import telemetry
+from api import outbox, telemetry
+from api.identity import User
 from api.paths import is_safe_session_id
 from api.pipeline import EventSink, redraft, run
 from api.schema import (
@@ -61,27 +63,11 @@ from api.schema import (
     Status,
     merge_dials,
 )
+from api.store import RunRecord, StoreUnavailable, get_store
 from api.visuals import illustrate
 
 _log = logging.getLogger(__name__)
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-_JOBS_DIR = _REPO_ROOT / "outputs" / "jobs"
-
-# The request that produced each job, kept beside the mirrors so history can say
-# WHICH PAPER a run was about. It lives in its own directory rather than as
-# `<id>.request.json` so that anything globbing the mirrors cannot pick it up,
-# and it is a sidecar rather than a new AgentOutput field because AgentOutput is
-# the MCP output contract that agent.yaml documents.
-_REQUESTS_DIR = _JOBS_DIR / "requests"
-
-# The source card each run extracted, kept for the same reason and in the same
-# shape as the request: together they are everything a redraft needs to write
-# this paper again without fetching it. Its own directory, so that anything
-# globbing the mirrors cannot pick it up.
-_CARDS_DIR = _JOBS_DIR / "cards"
-
-# Identifies THIS process. An id that doesn't carry it was minted elsewhere.
 _INSTANCE = uuid.uuid4().hex[:6]
 
 # Concurrent background runs. Small on purpose: each run already fans out
@@ -109,20 +95,41 @@ class _JobRecord:
 
     progress: JobProgress
     partial: AgentOutput
+    owner_id: str = ""
+    channel: str = "board"
+    request: AgentInput | None = None
+    parent_session_id: str | None = None
+    card: dict | None = None
+    progress_log: list[dict] = field(default_factory=list)
     future: Future | None = None
     result: AgentOutput | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
+@dataclass
+class RunMeta:
+    """Who owns a run, and whether it is a shared sample — enough to authorize."""
+
+    owner_id: str
+    is_sample: bool
+    kind: JobKind
+
+
 # --- public API -------------------------------------------------------------
 
-def start(inp: AgentInput) -> str:
+def start(inp: AgentInput, *, owner: User, channel: str = "board") -> str:
     """Accept a run and return its session_id immediately.
 
     The pipeline executes on a worker thread; nothing about `inp` is validated
     here beyond what AgentInput already guarantees. When `inp.images` is not
     `off`, the run is chained straight into `illustrate` (#31) — the caller
     gets a result with `images` already populated, not a second call to make.
+
+    `owner` is captured here, at submit time: the job may finish long after the
+    request that started it is gone, and it is still saved under this user.
+
+    Raises:
+        StoreUnavailable: the run could not be recorded, so it was not started.
     """
     def work(on_event: EventSink, session_id: str) -> AgentOutput:
         out = run(inp, on_event=on_event)
@@ -131,11 +138,16 @@ def start(inp: AgentInput) -> str:
             out, session_id, inp.images, card, inp.language, inp.liveliness, on_event,
         )
 
-    return _submit(inp, work)
+    return _submit(inp, work, owner=owner, channel=channel)
 
 
 def start_redraft(
-    session_id: str, changes: dict, allow_restate: bool = False
+    session_id: str,
+    changes: dict,
+    allow_restate: bool = False,
+    *,
+    owner: User,
+    channel: str = "board",
 ) -> str:
     """Accept a redraft of an earlier run and return its OWN session_id.
 
@@ -202,7 +214,10 @@ def start_redraft(
             on_event,
         )
 
-    return _submit(after, work, kind=JobKind.redraft)
+    return _submit(
+        after, work, kind=JobKind.redraft, owner=owner, channel=channel,
+        parent_session_id=session_id,
+    )
 
 
 def _chain_images(
@@ -237,6 +252,10 @@ def _submit(
     inp: AgentInput,
     work: Callable[[EventSink, str], AgentOutput],
     kind: JobKind = JobKind.run,
+    *,
+    owner: User,
+    channel: str = "board",
+    parent_session_id: str | None = None,
 ) -> str:
     """Register a job for `work` and hand back its session_id immediately.
 
@@ -262,11 +281,16 @@ def _submit(
             message="queued",
         ),
         partial=AgentOutput(status=Status.running, session_id=session_id),
+        owner_id=owner.id,
+        channel=channel,
+        request=inp,
+        parent_session_id=parent_session_id,
     )
+    # Pre-flight: a run the database cannot record is not started at all.
+    get_store().save_run(_record_of(session_id, record))
     with _LOCK:
         _evict_locked()
         _JOBS[session_id] = record
-    _write_request(session_id, inp)
     record.future = _POOL.submit(_execute, session_id, work)
     return session_id
 
@@ -300,13 +324,13 @@ def status(session_id: str) -> JobProgress:
             progress.elapsed_s = round(time.time() - progress.started_at, 1)
         return progress
 
-    if _read_mirror(session_id) is not None:
+    if _stored_output(session_id) is not None:
         return JobProgress(
             session_id=session_id,
             state=JobState.done,
             stage="done",
             result_available=True,
-            message="recovered from disk after a restart",
+            message="recovered from the database after a restart",
         )
     return JobProgress(
         session_id=session_id,
@@ -340,11 +364,11 @@ def result(session_id: str) -> AgentOutput | None:
             )
         ]
         return partial
-    return _read_mirror(session_id)
+    return _stored_output(session_id)
 
 
 def illustrate_session(
-    session_id: str, mode: ImageMode, force: bool = False
+    session_id: str, mode: ImageMode, force: bool = False, *, owner: User
 ) -> AgentOutput:
     """Turn a bare `session_id` into `illustrate`'s inputs, for a run that
     already finished.
@@ -360,8 +384,9 @@ def illustrate_session(
     so no `image_error` notice is raised for that case alone), and the dials
     (`read_request`, falling back to `AgentInput`'s own defaults —
     `Language.zh` / `liveliness=3` — when the request sidecar is absent),
-    then calls `api.visuals.illustrate` and rewrites the mirror
-    (`_mirror_safely`) with the result.
+    then calls `api.visuals.illustrate` and saves the illustrated output back
+    to the store (`_persist`, which falls back to the outbox). `owner` is the
+    caller; authorizing them is the route's job (`api.ownership.can_act`).
 
     Never raises, for any input:
       - unknown/expired `session_id` (`result(session_id) is None`) returns a
@@ -403,7 +428,15 @@ def illustrate_session(
     liveliness = request.liveliness if request is not None else 3
 
     illustrated = illustrate(out, session_id, mode, card, language, liveliness, force)
-    _mirror_safely(session_id, illustrated)
+    stored = get_store_run(session_id)
+    if stored is not None:
+        stored.output = illustrated.model_dump(mode="json")
+        if not _persist(stored):
+            illustrated.notices.append(_saved_locally_notice())
+    record = _get(session_id)
+    if record is not None:
+        with record.lock:
+            record.result = illustrated.model_copy(deep=True)
     return illustrated
 
 
@@ -425,7 +458,7 @@ def _execute(session_id: str, work: Callable[[EventSink, str], AgentOutput]) -> 
         # One Langfuse trace per job (a no-op without keys). It opens HERE, on
         # the worker thread, so every LLM call the work makes nests under it.
         with telemetry.job_trace(
-            session_id, record.progress.kind.value, read_request(session_id)
+            session_id, record.progress.kind.value, record.request, user_id=record.owner_id
         ):
             output = work(lambda event: _on_event(record, event), session_id)
     except Exception as err:  # a crash is a result, not an exception to lose
@@ -454,7 +487,10 @@ def _execute(session_id: str, work: Callable[[EventSink, str], AgentOutput]) -> 
         )
         record.progress.result_available = True
         record.progress.message = _finished_message(record.progress.kind, state)
-    _mirror_safely(session_id, output)
+    _log_progress(record, "done", record.progress.message)
+    if not _persist(_record_of(session_id, record)):
+        with record.lock:
+            record.result.notices.append(_saved_locally_notice())
     telemetry.record_quality(session_id, output)
 
 
@@ -495,12 +531,9 @@ def _on_event(record: _JobRecord, event: ProgressEvent) -> None:
         progress.result_available = bool(
             record.partial.platform_outputs or record.partial.claim_ledger
         )
-        session_id = progress.session_id
-
-    # Outside the lock: this touches the filesystem, and nothing else in the
-    # job needs to wait on a disk write to read its own progress.
-    if event.card:
-        _write_card(session_id, event.card)
+        if event.card:
+            record.card = dict(event.card)
+    _log_progress(record, event.stage, event.message)
 
 
 def _update(record: _JobRecord, **fields) -> None:
@@ -509,6 +542,15 @@ def _update(record: _JobRecord, **fields) -> None:
         for name, value in fields.items():
             setattr(record.progress, name, value)
         record.progress.updated_at = time.time()
+    if "stage" in fields:
+        _log_progress(record, fields["stage"], fields.get("message", ""))
+
+
+def _log_progress(record: _JobRecord, stage: str, message: str) -> None:
+    """Record one step with its time since start — what the demo replay plays."""
+    with record.lock:
+        t = round(max(0.0, time.time() - record.progress.started_at), 2)
+        record.progress_log.append({"stage": stage, "message": message or "", "t": t})
 
 
 # --- registry helpers -------------------------------------------------------
@@ -563,117 +605,138 @@ def _lost_message(session_id: str) -> str:
     )
 
 
-def jobs_dir() -> Path:
-    """Where finished runs are mirrored. One source of truth for readers."""
-    return _JOBS_DIR
+# --- persistence ------------------------------------------------------------
 
-
-# --- the request sidecar ----------------------------------------------------
-
-def _write_request(session_id: str, inp: AgentInput) -> None:
-    """Record what was asked for. Best effort — never sink a run over it."""
+def get_store_run(session_id: str) -> RunRecord | None:
+    """The stored row for a run, or None (unknown id, or the store is down)."""
+    if not is_safe_session_id(session_id):
+        return None
     try:
-        _REQUESTS_DIR.mkdir(parents=True, exist_ok=True)
-        (_REQUESTS_DIR / f"{session_id}.json").write_text(
-            inp.model_dump_json(indent=2), encoding="utf-8"
+        return get_store().get_run(session_id)
+    except StoreUnavailable:
+        return None
+
+
+def _stored_output(session_id: str) -> AgentOutput | None:
+    rec = get_store_run(session_id)
+    if rec is None or rec.output is None:
+        return None
+    try:
+        return AgentOutput.model_validate(rec.output)
+    except Exception as err:  # a corrupt row is the same as a missing one
+        _log.debug("job %s: unreadable stored output (%s)", session_id, err)
+        return None
+
+
+def _title_of(out: AgentOutput | None) -> str:
+    for draft in (out.platform_outputs if out else []):
+        for option in draft.title_options:
+            if option.strip():
+                return option.strip()
+    return ""
+
+
+def _record_of(session_id: str, record: _JobRecord) -> RunRecord:
+    """The store row for a live job, as it stands right now."""
+    with record.lock:
+        inp = record.request
+        out = record.result
+        return RunRecord(
+            session_id=session_id,
+            user_id=record.owner_id,
+            kind=record.progress.kind,
+            parent_session_id=record.parent_session_id,
+            status=out.status.value if out is not None else Status.running.value,
+            title=_title_of(out),
+            source=inp.source if inp is not None else "",
+            language=inp.language.value if inp is not None else "",
+            platforms=[p.value for p in inp.platforms] if inp is not None else [],
+            request=inp.model_dump(mode="json") if inp is not None else None,
+            output=out.model_dump(mode="json") if out is not None else None,
+            card=dict(record.card) if record.card else None,
+            progress=[dict(p) for p in record.progress_log],
+            channel=record.channel,
+            created_at=record.progress.started_at,
+            finished_at=record.progress.updated_at if out is not None else None,
         )
-    except Exception as err:
-        _log.debug("job %s: could not record the request (%s)", session_id, err)
+
+
+def _persist(rec: RunRecord) -> bool:
+    """Save a finished run; on an outage keep it in the outbox. True if saved."""
+    try:
+        get_store().save_run(rec)
+        return True
+    except StoreUnavailable as err:
+        _log.warning("job %s: database unreachable at finish (%s)", rec.session_id, err)
+        try:
+            outbox.write(rec)
+        except OSError as disk_err:
+            _log.error("job %s: outbox write failed too (%s)", rec.session_id, disk_err)
+        return False
+
+
+def _saved_locally_notice() -> Notice:
+    return Notice(
+        code=NoticeCode.saved_locally,
+        message=(
+            "Saved on this server only — it will be added to your history when the "
+            "database is reachable again."
+        ),
+    )
 
 
 def read_request(session_id: str) -> AgentInput | None:
-    """The request behind a run, or None when it was never recorded.
-
-    Runs mirrored before this existed have no sidecar, so callers must treat a
-    missing request as normal rather than as an error.
-    """
-    if not is_safe_session_id(session_id):
+    """The request behind a run, or None when it was never recorded."""
+    record = _get(session_id)
+    if record is not None and record.request is not None:
+        return record.request.model_copy(deep=True)
+    rec = get_store_run(session_id)
+    if rec is None or not rec.request:
         return None
-    path = _REQUESTS_DIR / f"{session_id}.json"
     try:
-        if not path.exists():
-            return None
-        return AgentInput.model_validate_json(path.read_text(encoding="utf-8"))
+        return AgentInput.model_validate(rec.request)
     except Exception as err:
-        _log.debug("job %s: unreadable request sidecar (%s)", session_id, err)
+        _log.debug("job %s: unreadable stored request (%s)", session_id, err)
         return None
-
-
-def _write_card(session_id: str, card: dict) -> None:
-    """Record what the paper said. Best effort — never sink a run over it."""
-    if not is_safe_session_id(session_id):
-        return
-    try:
-        _CARDS_DIR.mkdir(parents=True, exist_ok=True)
-        (_CARDS_DIR / f"{session_id}.json").write_text(
-            json.dumps(card, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-    except Exception as err:
-        _log.debug("job %s: could not record the source card (%s)", session_id, err)
 
 
 def read_card(session_id: str) -> dict | None:
     """The source card behind a run, or None when it was never recorded.
 
-    Same contract as `read_request`: a run from before this existed, or one
-    whose sidecar could not be written, has no card. That is normal — a caller
-    without one redrafts the slow way, from the source.
+    A run with no card is normal — a caller without one redrafts the slow way,
+    from the source.
     """
-    if not is_safe_session_id(session_id):
+    record = _get(session_id)
+    if record is not None:
+        with record.lock:
+            if record.card:
+                return dict(record.card)
+    rec = get_store_run(session_id)
+    return dict(rec.card) if rec is not None and isinstance(rec.card, dict) and rec.card else None
+
+
+def run_meta(session_id: str) -> RunMeta | None:
+    """Owner, sample flag and kind of a run — live registry first, then the store."""
+    record = _get(session_id)
+    if record is not None:
+        return RunMeta(owner_id=record.owner_id, is_sample=False, kind=record.progress.kind)
+    rec = get_store_run(session_id)
+    if rec is None:
         return None
-    path = _CARDS_DIR / f"{session_id}.json"
-    try:
-        if not path.exists():
-            return None
-        card = json.loads(path.read_text(encoding="utf-8"))
-    except Exception as err:  # corrupt or unreadable is the same as absent
-        _log.debug("job %s: unreadable card sidecar (%s)", session_id, err)
-        return None
-    return card if isinstance(card, dict) else None
+    return RunMeta(owner_id=rec.user_id, is_sample=rec.is_sample, kind=rec.kind)
 
 
-# --- disk mirror ------------------------------------------------------------
-
-def _mirror_path(session_id: str) -> Path:
-    return _JOBS_DIR / f"{session_id}.json"
-
-
-def _mirror_to_disk(session_id: str, output: AgentOutput) -> None:
-    """Write a finished result next to the other run artifacts."""
-    _JOBS_DIR.mkdir(parents=True, exist_ok=True)
-    _mirror_path(session_id).write_text(
-        json.dumps(output.model_dump(mode="json"), ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-
-
-def _mirror_safely(session_id: str, output: AgentOutput) -> None:
-    """Mirror, but never let a filesystem problem sink a completed job."""
-    try:
-        _mirror_to_disk(session_id, output)
-    except Exception as err:  # read-only / ephemeral FS: the in-memory result stands
-        _log.warning(
-            "job %s finished but could not be mirrored to disk (%s); the result "
-            "is still served from memory until this process restarts",
-            session_id, err,
-        )
-
-
-def _read_mirror(session_id: str) -> AgentOutput | None:
-    """Load a finished result written by an earlier life of this process."""
-    if not is_safe_session_id(session_id):
-        return None
-    path = _mirror_path(session_id)
-    try:
-        if not path.exists():
-            return None
-        return AgentOutput.model_validate_json(path.read_text(encoding="utf-8"))
-    except Exception as err:  # corrupt or unreadable mirror is the same as absent
-        _log.debug("job %s: unreadable mirror (%s)", session_id, err)
-        return None
+def progress_of(session_id: str) -> list[dict]:
+    """The steps a run went through, with seconds since start ([] if unknown)."""
+    record = _get(session_id)
+    if record is not None:
+        with record.lock:
+            return [dict(p) for p in record.progress_log]
+    rec = get_store_run(session_id)
+    return [dict(p) for p in rec.progress] if rec is not None else []
 
 
 __all__ = [
     "start", "start_redraft", "wait", "status", "result", "read_request",
-    "read_card", "jobs_dir", "Platform", "illustrate_session",
+    "read_card", "run_meta", "progress_of", "RunMeta", "Platform", "illustrate_session",
 ]

@@ -94,9 +94,9 @@ def real_config(monkeypatch):
 @pytest.fixture(autouse=True)
 def _isolate_job_mirrors(tmp_path, monkeypatch):
     """Point every job and asset artifact at a throwaway directory for this test."""
-    monkeypatch.setattr(jobs, "_JOBS_DIR", tmp_path / "jobs")
-    monkeypatch.setattr(jobs, "_REQUESTS_DIR", tmp_path / "jobs" / "requests", raising=False)
-    monkeypatch.setattr(jobs, "_CARDS_DIR", tmp_path / "jobs" / "cards", raising=False)
+    from api import outbox
+
+    monkeypatch.setattr(outbox, "_OUTBOX_DIR", tmp_path / "outbox")
     monkeypatch.setattr(assets, "_REPO_ROOT", tmp_path, raising=False)
     monkeypatch.setattr(assets, "_IMAGES_DIR", tmp_path / "outputs" / "images", raising=False)
     yield tmp_path
@@ -137,3 +137,45 @@ def _telemetry_off(monkeypatch):
     """
     for var in ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "TELEMETRY_ENABLED"):
         monkeypatch.delenv(var, raising=False)
+
+
+# --- users -------------------------------------------------------------------
+# One of each role, with matching profiles in the memory store, for any test
+# that needs an owner or a signed-in caller.
+
+from api.identity import Role, User  # noqa: E402
+
+MEMBER = User(id="u-member", email="member@example.org", role=Role.member)
+OTHER = User(id="u-other", email="other@example.org", role=Role.member)
+ADMIN = User(id="u-admin", email="admin@example.org", role=Role.admin)
+DEMO = User(id="u-demo", email="", role=Role.demo, is_anonymous=True)
+PENDING = User(id="u-pending", email="stranger@example.org", role=Role.pending)
+USERS = {"member": MEMBER, "other": OTHER, "admin": ADMIN, "demo": DEMO, "pending": PENDING}
+
+
+@pytest.fixture(autouse=True)
+def _seed_profiles(memory_store):
+    for user in USERS.values():
+        memory_store.update_profile(
+            user.id, email=user.email, role=user.role, is_anonymous=user.is_anonymous, created_at=1.0
+        )
+
+
+@pytest.fixture
+def member_user():
+    return MEMBER
+
+
+@pytest.fixture
+def other_user():
+    return OTHER
+
+
+@pytest.fixture
+def admin_user():
+    return ADMIN
+
+
+@pytest.fixture
+def demo_user():
+    return DEMO

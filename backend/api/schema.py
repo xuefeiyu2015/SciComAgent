@@ -77,6 +77,9 @@ class NoticeCode(str, Enum):
                                  # a silently-complete payload has nothing to
                                  # tell the human who is watching it
     unknown_session = "unknown_session"  # no job for that session_id (expired/lost)
+    saved_locally = "saved_locally"      # finished, but the database was down -> will sync
+    store_unavailable = "store_unavailable"  # database unreachable -> nothing started
+    quota_exceeded = "quota_exceeded"    # the caller's usage limit is reached
 
 
 class SourceKind(str, Enum):

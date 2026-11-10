@@ -19,6 +19,7 @@ work, and the platform (railpack.json) uses the latter.
 from __future__ import annotations
 
 import importlib
+import os
 import sys
 from typing import Literal
 from pathlib import Path
@@ -38,6 +39,7 @@ from starlette.requests import Request  # noqa: E402
 from starlette.responses import JSONResponse  # noqa: E402
 
 from api import jobs  # noqa: E402
+from api.identity import Role, User  # noqa: E402
 from api.check import check_faithfulness  # noqa: E402
 from api.config_loader import capabilities  # noqa: E402
 from api.feedback import record_feedback  # noqa: E402
@@ -74,6 +76,11 @@ _MAX_WAIT_S = 25
 
 # Server name mirrors agent.yaml.
 mcp = FastMCP("scicomm-agent")
+
+
+def _mcp_user() -> User:
+    """The account MCP runs belong to. Replaced by the configured service user."""
+    return User(id=os.environ.get("SCICOM_MCP_USER_ID", "mcp"), email="", role=Role.member)
 
 
 @mcp.tool()
@@ -133,7 +140,7 @@ def generate(
             background=background,
             images=images,
         )
-        session_id = jobs.start(inp)
+        session_id = jobs.start(inp, owner=_mcp_user(), channel="mcp")
     except Exception as exc:  # never crash the tool — surface as a failed result
         return AgentOutput(
             status=Status.failed,
@@ -236,6 +243,8 @@ def redraft(
             session_id,
             {k: v for k, v in changes.items() if v is not None},
             allow_restate=from_ledger,
+            owner=_mcp_user(),
+            channel="mcp",
         )
     except LookupError as exc:
         return AgentOutput(
@@ -365,7 +374,7 @@ def illustrate(session_id: str, images: ImageMode, force: bool = False) -> Agent
         the same way, so this tool never raises.
     """
     try:
-        return jobs.illustrate_session(session_id, images, force=force)
+        return jobs.illustrate_session(session_id, images, force=force, owner=_mcp_user())
     except Exception as exc:  # never crash the tool — surface as a failed result
         return AgentOutput(
             status=Status.failed,
