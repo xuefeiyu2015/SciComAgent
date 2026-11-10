@@ -42,7 +42,12 @@ def _token_from(request: Request) -> str:
     header = request.headers.get("authorization", "")
     if header.lower().startswith("bearer "):
         return header[7:].strip()
-    return request.cookies.get(COOKIE, "")
+    # The cookie exists for <img> loads only. Accepting it on /api would let a
+    # page on any sibling *.turingplanet.ai site (same-site, so SameSite=Lax
+    # does not stop it) spend the user's quota with a simple form POST.
+    if request.method == "GET" and request.url.path.startswith("/images/"):
+        return request.cookies.get(COOKIE, "")
+    return ""
 
 
 def _guarded(path: str) -> bool:

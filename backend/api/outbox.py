@@ -51,7 +51,13 @@ def flush(store: Store) -> int:
             _log.error("outbox file %s is unreadable (%s); leaving it for a human", path.name, err)
             continue
         try:
-            store.save_run(rec)
+            stored = store.get_run(rec.session_id)
+            newer = (
+                stored is not None and stored.output is not None
+                and (stored.finished_at or 0) >= (rec.finished_at or 0)
+            )
+            if not newer:  # a later save (e.g. images added) must not be undone
+                store.save_run(rec)
         except StoreUnavailable:
             break
         written += 1

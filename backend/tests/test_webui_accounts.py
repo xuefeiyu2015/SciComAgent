@@ -29,7 +29,7 @@ def _finished() -> AgentOutput:
 def _quiet(monkeypatch, tmp_path):
     monkeypatch.setattr(webui.settings, "drafter_reviewer_distinct", lambda: True)
     monkeypatch.setattr(jobs, "run", lambda inp, on_event=None: _finished())
-    monkeypatch.setattr(webui, "_UPLOAD_DIR", tmp_path / "uploads")
+    monkeypatch.setattr(webui.uploads, "UPLOAD_DIR", tmp_path / "uploads")
     monkeypatch.setattr(webui, "_IMAGES_DIR", tmp_path / "images")
     with jobs._LOCK:
         jobs._JOBS.clear()

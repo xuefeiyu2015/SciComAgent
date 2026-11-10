@@ -52,6 +52,7 @@ from api.identity import Role  # noqa: E402
 from api.ownership import can_act, can_read  # noqa: E402
 from api.run_assets import image_location  # noqa: E402
 from api.store import ReviewRecord, StoreUnavailable, UsageKind, get_store  # noqa: E402
+from api import uploads  # noqa: E402
 from api.uploads import store_upload  # noqa: E402
 from api.check import check_faithfulness  # noqa: E402
 from api.converse import converse  # noqa: E402
@@ -88,7 +89,6 @@ _log = logging.getLogger(__name__)
 _FRONTEND_DIR = _REPO_ROOT.parent / "frontend"
 _STATIC_DIR = _FRONTEND_DIR / "static"
 _I18N_PATH = Path(__file__).resolve().parent / "i18n.json"
-_UPLOAD_DIR = _REPO_ROOT / "outputs" / "uploads"
 _IMAGES_DIR = _REPO_ROOT / "outputs" / "images"
 
 # `StaticFiles(directory=...)` (below, the `/images` mount) raises at
@@ -295,7 +295,7 @@ async def upload(request: Request) -> JSONResponse:
 
     name = _safe_name(request.headers.get("X-Filename", "")) or "upload.pdf"
     path = await run_in_threadpool(
-        store_upload, _owner(request), _UPLOAD_DIR, f"{uuid.uuid4().hex[:8]}-{name}", data
+        store_upload, _owner(request), uploads.UPLOAD_DIR, f"{uuid.uuid4().hex[:8]}-{name}", data
     )
     return JSONResponse(
         {"source": str(path), "source_type": "pdf", "filename": name}
@@ -323,7 +323,10 @@ async def generate(request: Request) -> JSONResponse:
 
     # Records the run (503 if the database is down), charges it (429 past the
     # limit), and only then starts it — see api.jobs._submit.
-    session_id = await run_in_threadpool(lambda: jobs.start(inp, owner=_owner(request)))
+    try:
+        session_id = await run_in_threadpool(lambda: jobs.start(inp, owner=_owner(request)))
+    except ValueError as err:
+        raise _HttpError(400, str(err)) from err
     return JSONResponse({"session_id": session_id})
 
 
@@ -622,7 +625,11 @@ async def save(request: Request) -> JSONResponse:
 async def run_review(request: Request) -> JSONResponse:
     session_id = request.path_params["session_id"]
     await _require_read(request, session_id)
-    reviews = await run_in_threadpool(get_store().get_reviews, session_id)
+    meta = await run_in_threadpool(jobs.run_meta, session_id)
+    reviews = [
+        r for r in await run_in_threadpool(get_store().get_reviews, session_id)
+        if r.user_id == meta.owner_id
+    ]
     return JSONResponse({"reviews": [r.model_dump(mode="json") for r in reviews]})
 
 

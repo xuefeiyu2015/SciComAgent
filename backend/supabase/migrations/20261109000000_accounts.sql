@@ -4,6 +4,10 @@
 -- The backend talks to this database with the service-role key and enforces
 -- ownership itself (api/ownership.py). The RLS policies below are the second
 -- wall: they decide what a browser holding a user's JWT could read directly.
+-- Browsers get SELECT policies only. Every write goes through the backend,
+-- which checks who owns the run — a write policy here would let any signed-in
+-- user (guests included, with the public anon key) attach rows to a run that
+-- is not theirs.
 
 -- ---------------------------------------------------------------------------
 -- profiles: one row per auth user, created by trigger
@@ -204,25 +208,15 @@ create policy profiles_select on public.profiles
 -- runs: own rows, samples for every signed-in user, everything for admin.
 create policy runs_select on public.runs
   for select to authenticated using (user_id = auth.uid() or is_sample or public.is_admin());
-create policy runs_insert on public.runs
-  for insert to authenticated with check (user_id = auth.uid() and not is_sample);
-create policy runs_update on public.runs
-  for update to authenticated using (user_id = auth.uid()) with check (user_id = auth.uid() and not is_sample);
 
 create policy reviews_select on public.reviews
   for select to authenticated using (user_id = auth.uid() or public.is_admin());
-create policy reviews_write on public.reviews
-  for all to authenticated using (user_id = auth.uid()) with check (user_id = auth.uid());
 
 create policy conversations_select on public.conversations
   for select to authenticated using (user_id = auth.uid() or public.is_admin());
-create policy conversations_write on public.conversations
-  for all to authenticated using (user_id = auth.uid()) with check (user_id = auth.uid());
 
 create policy feedback_select on public.feedback
   for select to authenticated using (user_id = auth.uid() or public.is_admin());
-create policy feedback_insert on public.feedback
-  for insert to authenticated with check (user_id = auth.uid());
 
 -- usage: readable, never writable from a browser (try_charge is service-only).
 create policy usage_select on public.usage_events
@@ -244,10 +238,4 @@ create policy storage_select_own on storage.objects
   using (
     bucket_id in ('images', 'uploads')
     and ((storage.foldername(name))[1] = auth.uid()::text or public.is_admin())
-  );
-create policy storage_insert_own on storage.objects
-  for insert to authenticated
-  with check (
-    bucket_id in ('images', 'uploads')
-    and (storage.foldername(name))[1] = auth.uid()::text
   );

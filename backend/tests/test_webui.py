@@ -80,7 +80,7 @@ def _every_run_is_mine(monkeypatch):
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     """A test client whose writes land in tmp_path and whose /api is stubbed."""
-    monkeypatch.setattr(webui, "_UPLOAD_DIR", tmp_path / "uploads")
+    monkeypatch.setattr(webui.uploads, "UPLOAD_DIR", tmp_path / "uploads")
     monkeypatch.setattr(webui.settings, "drafter_reviewer_distinct", lambda: True)
     with TestClient(webui.app, headers=auth_headers()) as test_client:
         yield test_client

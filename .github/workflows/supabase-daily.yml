@@ -34,6 +34,7 @@ jobs:
     steps:
       - name: Skip when this project is not configured
         id: configured
+        working-directory: .   # runs before checkout; backend/ does not exist yet
         run: |
           if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SERVICE_ROLE_KEY" ]; then
             echo "no secrets for ${{ matrix.project }}; skipping"

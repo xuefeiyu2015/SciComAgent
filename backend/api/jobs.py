@@ -132,7 +132,10 @@ def start(inp: AgentInput, *, owner: User, channel: str = "board") -> str:
 
     Raises:
         StoreUnavailable: the run could not be recorded, so it was not started.
+        ValueError: a local pdf `source` that is not one of the owner's uploads.
     """
+    if inp.source_type is SourceType.pdf:
+        uploads.owned_upload(inp.source, owner)
     def work(on_event: EventSink, session_id: str) -> AgentOutput:
         out = run(_local_source(inp, owner), on_event=on_event)
         card = read_card(session_id) or {}
@@ -491,15 +494,22 @@ def illustrate_session(
         return refused
     illustrated = illustrate(out, session_id, mode, card, language, liveliness, force)
     _settle_images(owner, session_id, illustrated)  # the caller owns the run (can_act)
-    stored = get_store_run(session_id)
-    if stored is not None:
-        stored.output = illustrated.model_dump(mode="json")
-        if not _persist(stored):
-            illustrated.notices.append(_saved_locally_notice())
     record = _get(session_id)
     if record is not None:
+        # Live: the in-memory record is the newest full state of this run.
         with record.lock:
             record.result = illustrated.model_copy(deep=True)
+            record.progress.updated_at = time.time()
+        saved = _persist(_record_of(session_id, record))
+    else:
+        stored = get_store_run(session_id)
+        saved = True
+        if stored is not None:
+            stored.output = illustrated.model_dump(mode="json")
+            stored.finished_at = time.time()
+            saved = _persist(stored)
+    if not saved:
+        illustrated.notices.append(_saved_locally_notice())
     return illustrated
 
 
@@ -782,7 +792,14 @@ def run_meta(session_id: str) -> RunMeta | None:
     """Owner, sample flag and kind of a run — live registry first, then the store."""
     record = _get(session_id)
     if record is not None:
-        return RunMeta(owner_id=record.owner_id, is_sample=False, kind=record.progress.kind)
+        # The admin may mark a run as a sample while it is still in the live
+        # registry; that flag lives only in the store.
+        stored = get_store_run(session_id)
+        return RunMeta(
+            owner_id=record.owner_id,
+            is_sample=bool(stored and stored.is_sample),
+            kind=record.progress.kind,
+        )
     rec = get_store_run(session_id)
     if rec is None:
         return None
