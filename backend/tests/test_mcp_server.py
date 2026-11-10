@@ -41,6 +41,28 @@ from api.schema import (
 )
 
 
+import pytest  # noqa: E402
+
+from api.identity import Role  # noqa: E402
+from api.store import get_store  # noqa: E402
+
+_MCP_ID = "u-mcp-service"
+
+
+@pytest.fixture(autouse=True)
+def _service_user(monkeypatch):
+    """A configured MCP service user; these tests use made-up ids, so every run
+    reads as that user's. Isolation itself is tested in test_mcp_accounts.py."""
+    from api.jobs import RunMeta
+    from api.schema import JobKind
+
+    monkeypatch.setenv("SCICOM_MCP_USER_ID", _MCP_ID)
+    get_store().update_profile(_MCP_ID, email="mcp@example.org", role=Role.admin)
+    monkeypatch.setattr(
+        jobs, "run_meta", lambda sid: RunMeta(owner_id=_MCP_ID, is_sample=False, kind=JobKind.run)
+    )
+
+
 def _accepting(fn):
     """Adapt a 1-arg fake pipeline `run` to the (inp, on_event=...) signature."""
 
