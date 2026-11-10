@@ -1,0 +1,50 @@
+# Daily Supabase housekeeping (backend/scripts/supabase_daily.py), once per project:
+#   1. keep-alive — the free tier pauses a project after about a week idle, and
+#      a paused demo looks broken to whoever opens it;
+#   2. delete anonymous demo guests older than 7 days (sample runs are kept).
+#
+# Needs repository secrets (Settings → Secrets and variables → Actions):
+#   SUPABASE_PROD_URL, SUPABASE_PROD_SERVICE_ROLE_KEY,
+#   SUPABASE_DEV_URL,  SUPABASE_DEV_SERVICE_ROLE_KEY
+# A project whose secrets are not set is skipped, not failed.
+name: supabase-daily
+
+on:
+  schedule:
+    - cron: "17 3 * * *"   # 03:17 UTC every day
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  housekeeping:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [prod, dev]
+    env:
+      SUPABASE_URL: ${{ matrix.project == 'prod' && secrets.SUPABASE_PROD_URL || secrets.SUPABASE_DEV_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ matrix.project == 'prod' && secrets.SUPABASE_PROD_SERVICE_ROLE_KEY || secrets.SUPABASE_DEV_SERVICE_ROLE_KEY }}
+      SCICOM_STORE: supabase
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Skip when this project is not configured
+        id: configured
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SERVICE_ROLE_KEY" ]; then
+            echo "no secrets for ${{ matrix.project }}; skipping"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.configured.outputs.ok == 'true'
+      - uses: astral-sh/setup-uv@v5
+        if: steps.configured.outputs.ok == 'true'
+      - name: Keep the project awake and clear out old guests
+        if: steps.configured.outputs.ok == 'true'
+        run: uv run python -m scripts.supabase_daily --days 7
