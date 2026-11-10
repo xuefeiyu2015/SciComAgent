@@ -114,6 +114,19 @@ def _isolate_job_mirrors(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def memory_store():
+    """Every test gets a fresh in-memory store; no test reaches Supabase."""
+    from api import store as store_mod
+    from api.store_memory import MemoryStore
+
+    previous = store_mod._STORE
+    fresh = MemoryStore()
+    store_mod.set_store(fresh)
+    yield fresh
+    store_mod.set_store(previous)
+
+
+@pytest.fixture(autouse=True)
 def _telemetry_off(monkeypatch):
     """No test sends traces or scores to Langfuse.
 
