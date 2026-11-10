@@ -161,3 +161,12 @@ def test_local_config_js_has_public_keys_only(monkeypatch):
     assert 'globalThis.SCICOM_SUPABASE_URL = "https://abc.supabase.co";' in body
     assert "anon-public" in body and "site-key" in body
     assert "service-SECRET" not in body
+
+
+def test_the_public_overview_needs_no_sign_in():
+    """The landing page renders the tool list from /api/agent before anyone signs in."""
+    from webui import app as webui
+
+    with TestClient(webui.app) as c:
+        assert c.get("/api/agent").status_code == 200
+        assert c.get("/api/strings").status_code == 200

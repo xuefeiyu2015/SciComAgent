@@ -113,6 +113,23 @@ def usage_today(user: User) -> dict[UsageKind, int]:
     return get_store().usage_since(user.id, _window(user))
 
 
+def runs_left(user: User) -> int | None:
+    """How many more runs `user` may start now; None = no limit.
+
+    For a guest this is the smaller of their own remaining runs and what is
+    left of today's shared demo budget — the board uses it to open the featured
+    sample straight away when a guest arrives with nothing left.
+    """
+    limit = limits_for(user)[UsageKind.run]
+    if limit is None:
+        return None
+    left = max(0, limit - usage_today(user)[UsageKind.run])
+    if user.role is Role.demo:
+        demo_used = get_store().usage_since(None, _today_start(), demo_only=True)[UsageKind.run]
+        left = min(left, max(0, demo_cap()[UsageKind.run] - demo_used))
+    return left
+
+
 def featured_sample() -> str | None:
     """The featured sample's session id, only if it still exists and is a sample."""
     store = get_store()
@@ -162,5 +179,5 @@ def charge(user: User, kind: UsageKind, n: int = 1, session_id: str | None = Non
 
 __all__ = [
     "DEFAULTS", "DEMO_CAP_DEFAULT", "QuotaRefusal", "charge", "demo_cap",
-    "featured_sample", "limits_for", "usage_today",
+    "featured_sample", "limits_for", "runs_left", "usage_today",
 ]

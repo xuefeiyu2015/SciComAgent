@@ -34,6 +34,8 @@ const state = {
   settings: null,
   providers: [],
   history: [],
+  samples: [],        // the admin's sample runs, readable by everyone
+  me: null,           // /api/me: role, limits, usage, featured sample
   transcript: [],
   polling: null,
   openKey: null,
@@ -122,15 +124,34 @@ function imageFigure(asset) {
 /* ── transport ──────────────────────────────────────────────────────── */
 
 /* `SCICOM_API_BASE` (static/config.js) is the backend's address when the
- * pages are hosted apart from it; '' when the backend serves them itself. The
- * access cookie rides along via `credentials`; a 401 opens the gate dialog. */
+ * pages are hosted apart from it; '' when the backend serves them itself. Every
+ * call carries the signed-in user's token (static/auth.js); a 401 opens the
+ * sign-in dialog. A refusal keeps its body on the error (`err.body`), so a
+ * reached limit (429) can open the featured sample instead of a dead end. */
 async function api(path, options = {}) {
-  const resp = await fetch(`${globalThis.SCICOM_API_BASE || ''}${path}`, { credentials: 'include', ...options });
+  const token = globalThis.SciAuth ? await globalThis.SciAuth.token() : '';
+  const headers = { ...(options.headers || {}) };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const resp = await fetch(`${globalThis.SCICOM_API_BASE || ''}${path}`, { credentials: 'include', ...options, headers });
   let body = {};
   try { body = await resp.json(); } catch { /* an empty body is still an outcome */ }
-  if (resp.status === 401) globalThis.SciComGate?.show();
-  if (!resp.ok) throw new Error(body.error || `${resp.status} ${resp.statusText}`);
+  if (resp.status === 401) globalThis.SciAuth?.show();
+  if (!resp.ok) {
+    const err = new Error(localMessage(body) || `${resp.status} ${resp.statusText}`);
+    err.status = resp.status;
+    err.body = body;
+    throw err;
+  }
   return body;
+}
+
+/* A refusal written in both languages answers in the reader's. */
+function localMessage(body) {
+  if (!body) return '';
+  const zh = (globalThis.I18N && I18N.lang === 'zh');
+  if (body.code === 'quota_exceeded') return zh ? body.message_zh : body.message_en;
+  if (body.code === 'store_unavailable') return t('errors.storeDown');
+  return body.error || '';
 }
 
 const postJSON = (path, payload) =>
@@ -149,7 +170,10 @@ function toast(message, kind = 'info') {
 /* ── dialog ─────────────────────────────────────────────────────────── */
 
 function turn(label, html, who = 'agent', plain = '') {
-  if (plain) state.transcript.push({ role: who === 'you' ? 'you' : 'agent', text: plain });
+  if (plain) {
+    state.transcript.push({ role: who === 'you' ? 'you' : 'agent', text: plain });
+    saveConversation();
+  }
   const node = el('div', `turn ${who}`);
   node.innerHTML = `<div class="turn-label">${esc(label)}</div><div class="turn-body">${html}</div>`;
   $('#dialog').append(node);
@@ -332,7 +356,60 @@ async function startRun() {
     poll(node);
   } catch (err) {
     node.remove();
+    if (err.body && err.body.code === 'quota_exceeded') return limitReached(err.body);
     turn(t('board.speaker'), `<span style="color:var(--flag)">${esc(err.message)}</span>`);
+  }
+}
+
+/* ── the limit is reached: show a finished run instead of a dead end ─── */
+
+async function limitReached(refusal) {
+  const message = localMessage(refusal);
+  if (!refusal.featured_sample) {
+    turn(t('board.speaker'), `<span style="color:var(--flag)">${esc(message)}</span>`);
+    return;
+  }
+  await playFeatured(refusal.featured_sample, message);
+}
+
+/* Replay the featured sample's recorded steps (~18 s, skippable), then open it.
+   Nothing here calls a model: it is a recording, free at any budget. */
+async function playFeatured(sessionId, banner) {
+  let steps = [];
+  try {
+    steps = (await api(`/api/run/${sessionId}/progress`)).progress || [];
+  } catch { /* no recording: open the result directly */ }
+
+  const node = turn(t('board.speaker'),
+    `<div class="replay-banner">${esc(banner || t('replay.banner'))}</div>`
+    + `<div class="progress">${esc(t('replay.starting'))}</div>`
+    + `<div class="progress-bar"><i style="width:4%"></i></div>`);
+  const skip = el('button', 'btn btn-quiet replay-skip');
+  skip.type = 'button';
+  skip.textContent = t('replay.skip');
+  node.querySelector('.turn-body').append(skip);
+  const ctrl = new AbortController();
+  skip.onclick = () => ctrl.abort();
+
+  const bar = node.querySelector('.progress-bar i');
+  const line = node.querySelector('.progress');
+  let shown = 0;
+  await replayRun(steps, (step) => {
+    shown += 1;
+    bar.style.width = `${Math.max(6, Math.round((shown / steps.length) * 100))}%`;
+    line.textContent = `${step.stage}${step.message ? ` · ${step.message}` : ''}`;
+  }, { signal: ctrl.signal });
+
+  skip.remove();
+  clearInterval(state.polling);
+  state.sessionId = sessionId;
+  state.decisions = {};
+  state.drafts = {};
+  try {
+    await loadResult(node);
+    toast(t('replay.opened'));
+  } catch (err) {
+    toast(err.message, 'error');
   }
 }
 
@@ -1461,7 +1538,7 @@ function offerSave() {
     <p>${esc(t('save.clean'))}</p>`;
 
   const slip = el('div', 'slip');
-  slip.innerHTML = `<dl><dt>${esc(t('save.folder'))}</dt><dd><code>outputs/reviews/</code></dd></dl>`;
+  slip.innerHTML = `<p class="note">${esc(t('save.where'))}</p>`;
   const name = el('input');
   name.type = 'text';
   name.value = suggestName();
@@ -1476,8 +1553,18 @@ function offerSave() {
     try {
       const out = structuredClone(state.result);
       out.platform_outputs = Object.values(state.drafts);
-      const body = await postJSON('/api/save', { filename: name.value, result: out });
-      slip.innerHTML = `<dl><dt>${esc(t('save.written'))}</dt><dd>${body.written.map((p) => esc(p)).join('<br>')}</dd></dl>`;
+      const body = await postJSON('/api/save', {
+        session_id: state.sessionId, result: out, decisions: decisionsByPlatform(),
+      });
+      slip.innerHTML = `<dl><dt>${esc(t('save.written'))}</dt><dd></dd></dl>`;
+      const links = slip.querySelector('dd');
+      Object.entries(body.texts).forEach(([platform, text]) => {
+        const a = el('a');
+        a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
+        a.download = `${name.value || 'review'}.${platform}.txt`;
+        a.textContent = a.download;
+        links.append(a, el('br'));
+      });
     } catch (err) {
       save.disabled = false;
       toast(err.message, 'error');
@@ -1491,6 +1578,32 @@ function offerSave() {
   panel.append(slip);
   board.prepend(panel);
   board.scrollTop = 0;
+}
+
+/* "platform:index" -> decision, regrouped per platform for the database. */
+function decisionsByPlatform() {
+  const out = {};
+  Object.entries(state.decisions).forEach(([key, value]) => {
+    const [platform, index] = key.split(':');
+    (out[platform] = out[platform] || {})[index] = value;
+  });
+  return out;
+}
+
+/* The conversation is kept under the run it is about, so reopening the run
+   brings it back. A failed save says so and is retried with the next turn. */
+let conversationTimer = null;
+function saveConversation() {
+  if (!state.sessionId || !state.result) return;
+  clearTimeout(conversationTimer);
+  const sessionId = state.sessionId;
+  conversationTimer = setTimeout(async () => {
+    try {
+      await postJSON('/api/conversation', { session_id: sessionId, messages: state.transcript });
+    } catch (err) {
+      if (err.status !== 404) toast(t('chat.notSaved'), 'error');
+    }
+  }, 600);
 }
 
 function suggestName() {
@@ -1560,8 +1673,11 @@ async function loadHistory() {
   try {
     const body = await api('/api/history?limit=50');
     state.history = body.runs;
+    state.samples = body.samples || [];
   } catch (err) {
     state.history = [];
+    state.samples = [];
+    if (err.status === 503) toast(err.message, 'error');
   }
   renderHistory();
 }
@@ -1571,23 +1687,36 @@ function renderHistory() {
   if (!host) return;
   host.innerHTML = '';
 
+  if (state.samples.length) {
+    const head = el('h3', 'hist-group');
+    head.textContent = t('history.samples');
+    host.append(head);
+    state.samples.forEach((run) => host.append(historyRow(run, true)));
+    const mine = el('h3', 'hist-group');
+    mine.textContent = t('history.mine');
+    host.append(mine);
+  }
+
   if (!state.history.length) {
     const empty = el('p', 'note');
     empty.textContent = t('history.empty');
     host.append(empty);
     return;
   }
+  state.history.forEach((run) => host.append(historyRow(run, false)));
+}
 
-  state.history.forEach((run) => {
-    const row = el('button', 'histrow');
-    row.type = 'button';
-    if (run.session_id === state.sessionId) row.dataset.open = '1';
-    row.innerHTML = `<span class="hist-title">${esc(run.title)}</span>`
-      + `<span class="hist-meta">${esc(stamp(run.created_at))} · ${esc(run.platforms.join(' · '))}`
-      + ` · ${esc(t('history.claims', { count: run.claims }))}</span>`;
-    row.onclick = () => reopen(run.session_id);
-    host.append(row);
-  });
+function historyRow(run, sample) {
+  const row = el('button', 'histrow');
+  row.type = 'button';
+  if (run.session_id === state.sessionId) row.dataset.open = '1';
+  if (sample) row.dataset.sample = '1';
+  const owner = run.owner_email ? ` · ${esc(run.owner_email)}` : '';
+  row.innerHTML = `<span class="hist-title">${esc(run.title)}</span>`
+    + `<span class="hist-meta">${esc(stamp(run.created_at))} · ${esc(run.platforms.join(' · '))}`
+    + ` · ${esc(t('history.claims', { count: run.claims }))}${owner}</span>`;
+  row.onclick = () => (sample ? playFeatured(run.session_id, t('replay.sample')) : reopen(run.session_id));
+  return row;
 }
 
 function stamp(seconds) {
@@ -1596,8 +1725,9 @@ function stamp(seconds) {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-/* Reopening gives the ORIGINAL draft: review decisions are not persisted, so
-   pretending to resume one would quietly lose the earlier pass. */
+/* Reopening gives the ORIGINAL draft plus the conversation that was had about
+   it. Saved reviews live in the database (the download is the edited text);
+   the draft on screen starts from the run's own output. */
 async function reopen(sessionId) {
   clearInterval(state.polling);
   state.sessionId = sessionId;
@@ -1609,6 +1739,15 @@ async function reopen(sessionId) {
     toast(err.message, 'error');
     return;
   }
+  try {
+    const { messages } = await api(`/api/run/${sessionId}/conversation`);
+    state.transcript = [];
+    (messages || []).forEach((m) => {
+      const who = m.role === 'you' ? 'you' : 'agent';
+      turn(who === 'you' ? t('board.you') : t('board.speaker'), esc(m.text), who);
+      state.transcript.push(m);
+    });
+  } catch { /* a run with no conversation yet */ }
   renderHistory();
   toast(t('history.reopenNote'));
 }
@@ -2031,6 +2170,7 @@ async function startRedraft(changes, allowRestate = false) {
     });
   } catch (err) {
     node.remove();
+    if (err.body && err.body.code === 'quota_exceeded') return limitReached(err.body);
     turn(t('board.speaker'), `<span style="color:var(--flag)">${esc(err.message)}</span>`);
     return;
   }
@@ -2087,8 +2227,115 @@ function proposal(reply) {
   return box;
 }
 
+/* ── who is signed in ───────────────────────────────────────────────── */
+
+async function loadMe() {
+  try {
+    state.me = await api('/api/me');
+  } catch {
+    state.me = null;
+  }
+  renderMe();
+}
+
+function renderMe() {
+  const host = $('#whoami');
+  if (!host || !state.me) return;
+  const me = state.me;
+  const who = me.is_anonymous ? t('me.guest') : (me.email || me.id);
+  const used = me.usage_today || {};
+  const limits = me.limits || {};
+  const runs = limits.run == null ? t('me.unlimited')
+    : t('me.runsLeft', { left: Math.max(0, limits.run - (used.run || 0)), total: limits.run });
+  host.textContent = `${who} · ${runs}`;
+  const admin = me.role === 'admin';
+  document.querySelectorAll('[data-admin-only]').forEach((n) => { n.hidden = !admin; });
+  if (admin) loadAdmin();
+}
+
+/* ── admin: users, limits, samples, demo budget ─────────────────────── */
+
+async function loadAdmin() {
+  try {
+    const [{ users }, cap] = await Promise.all([api('/api/admin/users'), api('/api/admin/demo-cap')]);
+    renderAdmin(users, cap);
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function renderAdmin(users, cap) {
+  const host = $('#admin-users');
+  if (!host) return;
+  host.innerHTML = '';
+  const table = el('table', 'admin-table');
+  table.innerHTML = `<thead><tr><th>${esc(t('admin.user'))}</th><th>${esc(t('admin.role'))}</th>`
+    + `<th>${esc(t('admin.runs'))}</th><th>${esc(t('admin.images'))}</th><th>${esc(t('admin.calls'))}</th><th></th></tr></thead>`;
+  const body = el('tbody');
+  users.filter((u) => !u.is_anonymous).forEach((u) => {
+    const row = el('tr');
+    const used = u.usage_today || {};
+    const field = (kind, value) =>
+      `<input type="number" min="0" data-kind="${kind}" value="${value ?? ''}" placeholder="${esc(String(u.limits[kind] ?? '∞'))}"`
+      + ` aria-label="${esc(kind)}"><small>${used[kind] || 0}</small>`;
+    row.innerHTML = `<td>${esc(u.email || u.id)}</td>`
+      + `<td><select>${['admin', 'member', 'demo', 'pending'].map((r) =>
+        `<option${r === u.role ? ' selected' : ''}>${r}</option>`).join('')}</select></td>`
+      + `<td>${field('run', u.daily_runs)}</td><td>${field('image', u.daily_images)}</td><td>${field('call', u.daily_calls)}</td>`;
+    const save = el('button', 'btn');
+    save.type = 'button';
+    save.textContent = t('admin.save');
+    save.onclick = async () => {
+      const limits = {};
+      row.querySelectorAll('input[data-kind]').forEach((i) => { limits[i.dataset.kind] = i.value === '' ? null : Number(i.value); });
+      try {
+        await postJSON(`/api/admin/users/${u.id}`, { role: row.querySelector('select').value, limits });
+        toast(t('admin.saved'));
+        loadAdmin();
+      } catch (err) { toast(err.message, 'error'); }
+    };
+    const cell = el('td');
+    cell.append(save);
+    row.append(cell);
+    body.append(row);
+  });
+  table.append(body);
+  host.append(table);
+
+  const capHost = $('#admin-cap');
+  capHost.innerHTML = `<p class="note">${esc(t('admin.capNote'))}</p>`;
+  ['run', 'image', 'call'].forEach((kind) => {
+    const label = el('label', 'admin-cap');
+    label.innerHTML = `<span>${esc(t(`admin.${kind === 'run' ? 'runs' : kind === 'image' ? 'images' : 'calls'}`))}</span>`
+      + `<input type="number" min="0" data-kind="${kind}" value="${cap[kind]}">`;
+    capHost.append(label);
+  });
+  const saveCap = el('button', 'btn');
+  saveCap.type = 'button';
+  saveCap.textContent = t('admin.save');
+  saveCap.onclick = async () => {
+    const values = {};
+    capHost.querySelectorAll('input[data-kind]').forEach((i) => { values[i.dataset.kind] = Number(i.value); });
+    try { await postJSON('/api/admin/demo-cap', values); toast(t('admin.saved')); }
+    catch (err) { toast(err.message, 'error'); }
+  };
+  capHost.append(saveCap);
+}
+
+async function markSample(featured) {
+  if (!state.sessionId || !state.result) { toast(t('admin.openFirst'), 'error'); return; }
+  try {
+    await postJSON('/api/admin/samples', { session_id: state.sessionId, sample: true, featured });
+    toast(featured ? t('admin.featuredDone') : t('admin.sampleDone'));
+    loadHistory();
+    loadMe();
+  } catch (err) { toast(err.message, 'error'); }
+}
+
 async function init() {
   await loadStrings();
+  await globalThis.SciAuth.ready();
+  await loadMe();
   document.querySelectorAll('[data-lang-switch]').forEach((b) => { b.onclick = toggleLanguage; });
   onLanguageChange(() => {
     // Re-render everything the page drew itself; the markup's own data-i18n
@@ -2105,6 +2352,9 @@ async function init() {
   $('#open-settings').onclick = () => openSettings();
   $('#close-settings').onclick = closeSettings;
   $('#new-run').onclick = () => { resetRun(); renderHistory(); };
+  $('#sign-out').onclick = () => globalThis.SciAuth.signOut();
+  $('#mark-sample').onclick = () => markSample(false);
+  $('#mark-featured').onclick = () => markSample(true);
   document.querySelectorAll('#settings .dlg-tab').forEach((tab) => {
     tab.onclick = () => showTab(tab.dataset.tab);
   });
@@ -2158,6 +2408,13 @@ async function init() {
   loadHistory();
   greeting();
   askNext();
+
+  // A guest who arrives with nothing left to spend sees a finished run at once,
+  // not a form that will only refuse them.
+  const me = state.me;
+  if (me && me.role === 'demo' && me.runs_left === 0 && me.featured_sample) {
+    playFeatured(me.featured_sample, t('replay.banner'));
+  }
 }
 
 init();

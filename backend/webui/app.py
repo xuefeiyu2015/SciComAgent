@@ -669,6 +669,7 @@ async def me(request: Request) -> JSONResponse:
             "is_anonymous": user.is_anonymous,
             "limits": {k.value: v for k, v in quota.limits_for(user).items()},
             "usage_today": {k.value: v for k, v in quota.usage_today(user).items()},
+            "runs_left": quota.runs_left(user),
             "featured_sample": quota.featured_sample(),
         }
 

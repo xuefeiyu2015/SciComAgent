@@ -119,3 +119,17 @@ def test_profile_override_beats_default():
     quota.charge(MEMBER, UsageKind.image)
     with pytest.raises(quota.QuotaRefusal):
         quota.charge(MEMBER, UsageKind.image)
+
+
+def test_runs_left():
+    assert quota.runs_left(ADMIN) is None
+    assert quota.runs_left(MEMBER) == 20
+    quota.charge(DEMO, UsageKind.run)
+    assert quota.runs_left(DEMO) == 1
+    assert quota.runs_left(PENDING) == 0
+
+
+def test_runs_left_for_a_guest_counts_the_demo_cap():
+    get_store().write_app_settings({"demo_cap": {"run": 1}})
+    quota.charge(_guest(7), UsageKind.run)
+    assert quota.runs_left(DEMO) == 0

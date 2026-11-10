@@ -323,3 +323,8 @@ def test_startup_flushes_the_outbox(monkeypatch):
     with TestClient(webui.app):
         pass
     assert calls and calls[0] is get_store()
+
+
+def test_me_reports_runs_left():
+    assert _as("demo").get("/api/me").json()["runs_left"] == 2
+    assert _as("admin").get("/api/me").json()["runs_left"] is None

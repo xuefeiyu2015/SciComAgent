@@ -32,9 +32,10 @@ from api.store import StoreUnavailable
 COOKIE = "scicom_session"
 DEFAULT_FRONTEND_ORIGINS = "https://scicom-app.apps.turingplanet.ai"
 
-# Reachable without a token: the page needs its strings before sign-in, and
+# Reachable without a token: the pages need their strings and the public
+# overview its tool list (the agent's manifest) before anyone signs in, and
 # signing in/out is how you get or drop the cookie.
-_OPEN_PATHS = {"/api/strings", "/api/auth/session", "/api/auth/logout"}
+_OPEN_PATHS = {"/api/strings", "/api/agent", "/api/auth/session", "/api/auth/logout"}
 
 
 def _token_from(request: Request) -> str:
