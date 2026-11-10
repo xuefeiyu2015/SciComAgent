@@ -33,12 +33,13 @@ from api.schema import (
     Status,
 )
 from api.store import StoreUnavailable
-from tests.conftest import MEMBER
+from tests.conftest import ADMIN
 
 
-_start = functools.partial(jobs.start, owner=MEMBER)
-_redraft = functools.partial(jobs.start_redraft, owner=MEMBER)
-_illustrate = functools.partial(jobs.illustrate_session, owner=MEMBER)
+# ADMIN: unlimited, so the registry tests can start as many jobs as they need.
+_start = functools.partial(jobs.start, owner=ADMIN)
+_redraft = functools.partial(jobs.start_redraft, owner=ADMIN)
+_illustrate = functools.partial(jobs.illustrate_session, owner=ADMIN)
 
 
 @pytest.fixture(autouse=True)
@@ -538,7 +539,7 @@ def test_execute_hands_work_the_session_id_and_stays_generic(monkeypatch):
         seen["session_id"] = session_id
         return _finished()
 
-    session_id = jobs._submit(_input(), work, owner=MEMBER)
+    session_id = jobs._submit(_input(), work, owner=ADMIN)
     jobs.wait(session_id, 5)
 
     assert seen["session_id"] == session_id

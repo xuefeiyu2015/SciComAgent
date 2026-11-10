@@ -43,7 +43,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from api import outbox, telemetry
+from api import outbox, quota, run_assets, telemetry, uploads
 from api.identity import User
 from api.paths import is_safe_session_id
 from api.pipeline import EventSink, redraft, run
@@ -60,10 +60,11 @@ from api.schema import (
     Platform,
     ProgressEvent,
     REDRAFTABLE_DIALS,
+    SourceType,
     Status,
     merge_dials,
 )
-from api.store import RunRecord, StoreUnavailable, get_store
+from api.store import RunRecord, StoreUnavailable, UsageKind, get_store
 from api.visuals import illustrate
 
 _log = logging.getLogger(__name__)
@@ -96,6 +97,7 @@ class _JobRecord:
     progress: JobProgress
     partial: AgentOutput
     owner_id: str = ""
+    owner: User | None = None
     channel: str = "board"
     request: AgentInput | None = None
     parent_session_id: str | None = None
@@ -132,10 +134,10 @@ def start(inp: AgentInput, *, owner: User, channel: str = "board") -> str:
         StoreUnavailable: the run could not be recorded, so it was not started.
     """
     def work(on_event: EventSink, session_id: str) -> AgentOutput:
-        out = run(inp, on_event=on_event)
+        out = run(_local_source(inp, owner), on_event=on_event)
         card = read_card(session_id) or {}
         return _chain_images(
-            out, session_id, inp.images, card, inp.language, inp.liveliness, on_event,
+            out, session_id, inp.images, card, inp.language, inp.liveliness, on_event, owner,
         )
 
     return _submit(inp, work, owner=owner, channel=channel)
@@ -203,7 +205,7 @@ def start_redraft(
 
     def work(on_event: EventSink, new_session_id: str) -> AgentOutput:
         out = redraft(
-            prev, before, after, card,
+            prev, before, _local_source(after, owner), card,
             on_event=on_event, allow_restate=allow_restate,
         )
         # Same images logic as `start`'s closure: `after`'s dials and the
@@ -211,7 +213,7 @@ def start_redraft(
         # images enabled is not a silent no-op (#33).
         return _chain_images(
             out, new_session_id, after.images, card, after.language, after.liveliness,
-            on_event,
+            on_event, owner,
         )
 
     return _submit(
@@ -228,6 +230,7 @@ def _chain_images(
     language: Language,
     liveliness: int,
     on_event: EventSink,
+    owner: User,
 ) -> AgentOutput:
     """Chain a just-finished run straight into `illustrate` (#31).
 
@@ -243,9 +246,53 @@ def _chain_images(
     """
     if mode is ImageMode.off or out.status in (Status.failed, Status.no_claims):
         return out
+    refusal = _charge_first_image(owner, session_id)
+    if refusal is not None:
+        out = out.model_copy(deep=True)
+        out.notices.append(refusal)
+        on_event(ProgressEvent(stage="images", message="images skipped — limit reached"))
+        return out
     illustrated = illustrate(out, session_id, mode, card, language, liveliness)
+    _settle_images(owner, session_id, illustrated)
     on_event(ProgressEvent(stage="images", message="images generated"))
     return illustrated
+
+
+def _charge_first_image(owner: User, session_id: str) -> Notice | None:
+    """Charge one image before any is made; a refusal becomes a notice.
+
+    How many images `illustrate` will make is not known in advance (a cover,
+    plus claim cards up to the configured cap), so one is charged up front —
+    proving the user has image budget left — and the rest after
+    (`_settle_images`). The draft never depends on images: a refusal skips
+    them and says why.
+    """
+    try:
+        quota.charge(owner, UsageKind.image, 1, session_id=session_id)
+    except quota.QuotaRefusal as refusal:
+        return Notice(code=NoticeCode.image_error, message=refusal.message_en)
+    return None
+
+
+def _settle_images(owner: User, session_id: str, out: AgentOutput) -> None:
+    """Charge the images beyond the first, and copy them all to Storage."""
+    extra = len(out.images) - 1
+    if extra > 0:
+        try:
+            quota.charge(owner, UsageKind.image, extra, session_id=session_id)
+        except quota.QuotaRefusal:
+            # Already generated; the overshoot is bounded by the image cap.
+            _log.info("job %s: %d extra images went past %s's limit", session_id, extra, owner.id)
+        except StoreUnavailable:
+            pass
+    run_assets.upload_images(session_id, owner.id, out)
+
+
+def _local_source(inp: AgentInput, owner: User) -> AgentInput:
+    """An uploaded PDF the redeploy wiped is fetched back from Storage first."""
+    if inp.source_type is not SourceType.pdf:
+        return inp
+    return inp.model_copy(update={"source": uploads.ensure_local(inp.source, owner.id)})
 
 
 def _submit(
@@ -282,12 +329,22 @@ def _submit(
         ),
         partial=AgentOutput(status=Status.running, session_id=session_id),
         owner_id=owner.id,
+        owner=owner,
         channel=channel,
         request=inp,
         parent_session_id=parent_session_id,
     )
-    # Pre-flight: a run the database cannot record is not started at all.
+    # Pre-flight: a run the database cannot record is not started at all, and
+    # nothing is charged for it. Then the run is charged — before any model
+    # call — and only then handed to a worker.
     get_store().save_run(_record_of(session_id, record))
+    try:
+        quota.charge(owner, UsageKind.run, 1, session_id=session_id)
+    except quota.QuotaRefusal:
+        refused = _record_of(session_id, record)
+        refused.status = "refused"
+        _persist(refused)
+        raise
     with _LOCK:
         _evict_locked()
         _JOBS[session_id] = record
@@ -427,7 +484,13 @@ def illustrate_session(
     language = request.language if request is not None else Language.zh
     liveliness = request.liveliness if request is not None else 3
 
+    refusal = _charge_first_image(owner, session_id)
+    if refusal is not None:
+        refused = out.model_copy(deep=True)
+        refused.notices.append(refusal)
+        return refused
     illustrated = illustrate(out, session_id, mode, card, language, liveliness, force)
+    _settle_images(owner, session_id, illustrated)  # the caller owns the run (can_act)
     stored = get_store_run(session_id)
     if stored is not None:
         stored.output = illustrated.model_dump(mode="json")

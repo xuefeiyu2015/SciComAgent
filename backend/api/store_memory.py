@@ -181,6 +181,9 @@ class MemoryStore:
 
     def signed_url(self, bucket: str, path: str, ttl_s: int) -> str:
         self._check()
+        with self._lock:
+            if (bucket, path) not in self._objects:
+                raise StoreUnavailable(f"no object {bucket}/{path}")  # as Supabase refuses to sign it
         return f"memory://{bucket}/{path}?ttl={ttl_s}"
 
     # --- housekeeping -------------------------------------------------------

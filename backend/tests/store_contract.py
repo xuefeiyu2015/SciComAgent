@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
 from api.identity import Role
 from api.schema import JobKind
-from api.store import Profile, ReviewRecord, RunRecord, UsageKind
+from api.store import Profile, ReviewRecord, RunRecord, StoreUnavailable, UsageKind
 
 
 def ours(runs: list[RunRecord]) -> list[RunRecord]:
@@ -159,6 +161,8 @@ def test_objects_roundtrip(store, ids):
     assert store.get_object("images", f"{ids['alice']}/ct_1/cover.png") == b"png"
     assert store.get_object("images", f"{ids['alice']}/ct_1/nope.png") is None
     assert store.signed_url("images", f"{ids['alice']}/ct_1/cover.png", 300)
+    with pytest.raises(StoreUnavailable):
+        store.signed_url("images", f"{ids['alice']}/ct_1/nope.png", 300)
 
 
 def test_delete_user_keeps_sample_runs(store, ids):
