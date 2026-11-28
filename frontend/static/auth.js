@@ -34,12 +34,16 @@
     or: '或者', demo: '试用演示', demoNote: '演示账号只属于你，可以生成少量内容。',
     notInvited: '这个邮箱还没有被邀请。请联系管理员。', down: '连不上登录服务，请稍后再试。',
     unconfigured: '这个服务器还没有配置登录（SUPABASE_URL）。', checking: '请稍候…',
+    demoSignedIn: '你已用 {email} 登录，所以演示链接用的是这个账号。想以访客身份试用，请先退出。',
+    signOutForDemo: '退出并试用演示', dismiss: '关闭',
   } : {
     title: 'Sign in', lead: 'Invited colleagues sign in with their email. Just looking? Try the demo.',
     email: 'Email', send: 'Send me a sign-in link', sent: 'A sign-in link is on its way to your inbox.',
     or: 'or', demo: 'Try the demo', demoNote: 'A guest account of your own, with a few free runs.',
     notInvited: 'That email has not been invited yet. Ask the admin for access.', down: 'Cannot reach sign-in. Try again shortly.',
     unconfigured: 'Sign-in is not configured on this server (SUPABASE_URL).', checking: 'One moment…',
+    demoSignedIn: 'You are signed in as {email}, so the demo link uses that account. To try it as a guest, sign out first.',
+    signOutForDemo: 'Sign out and try the demo', dismiss: 'Dismiss',
   };
 
   const client = URL_ && ANON && globalThis.supabase
@@ -171,12 +175,38 @@
     });
   }
 
+  // The demo link keeps an account that is already signed in (a real visitor
+  // never is). Say so, so a run made from here is not mistaken for a guest's.
+  // Signing out reloads the same ?demo=1 address, which then makes the guest.
+  function demoWhileSignedIn(email) {
+    const bar = document.createElement('div');
+    bar.className = 'auth-notice';
+    bar.setAttribute('role', 'status');
+    const msg = document.createElement('span');
+    msg.textContent = text.demoSignedIn.replace('{email}', email || '');
+    const out = document.createElement('button');
+    out.type = 'button';
+    out.textContent = text.signOutForDemo;
+    out.onclick = () => signOut();
+    const x = document.createElement('button');
+    x.type = 'button';
+    x.textContent = '×';
+    x.setAttribute('aria-label', text.dismiss);
+    x.onclick = () => bar.remove();
+    bar.append(msg, out, x);
+    document.body.append(bar);
+  }
+
   function ready() {
     if (!client) { show(); return readyPromise; }
     client.auth.getSession().then(({ data }) => {
+      const demo = new URLSearchParams(location.search).get('demo') === '1';
+      if (data.session && demo && !data.session.user.is_anonymous) {
+        demoWhileSignedIn(data.session.user.email);
+      }
       if (!data.session) {
         // "Try the demo" from the overview page lands here with ?demo=1.
-        if (new URLSearchParams(location.search).get('demo') === '1') {
+        if (demo) {
           show();
           veil.querySelector('.auth-demo').click();
         } else {

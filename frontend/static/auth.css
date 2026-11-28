@@ -29,3 +29,16 @@
 .auth-captcha:empty { display: none; }
 .auth-captcha { margin-top: 10px; }
 .auth-status { min-height: 20px; margin: 10px 0 0; color: #b42318; font-size: 13px; }
+
+/* "You are signed in as …" when the demo link is opened while signed in. */
+.auth-notice {
+  position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 1000;
+  display: flex; align-items: center; gap: 12px; max-width: min(720px, calc(100vw - 32px));
+  padding: 10px 14px; border-radius: 10px; font-size: 14px; line-height: 1.4;
+  background: #fff8e1; color: #3d2f00; border: 1px solid #f0d58a; box-shadow: 0 4px 16px rgba(0,0,0,.12);
+}
+.auth-notice button {
+  flex: none; font: inherit; cursor: pointer; border-radius: 6px; padding: 4px 10px;
+  border: 1px solid #c9a94a; background: #fff; color: inherit;
+}
+.auth-notice button:last-child { border: none; background: none; font-size: 18px; padding: 0 4px; }
