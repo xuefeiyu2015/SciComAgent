@@ -41,7 +41,9 @@ def project():
         email = f"rls-{uuid.uuid4().hex[:8]}@example.org"
         password = uuid.uuid4().hex
         if invited:
-            uid = admin.auth.admin.invite_user_by_email(email).user.id
+            # An invite link, not an invite email: same server path (the user is
+            # created, then marked invited), without spending the hourly email limit.
+            uid = admin.auth.admin.generate_link({"type": "invite", "email": email}).user.id
             admin.auth.admin.update_user_by_id(uid, {"password": password, "email_confirm": True})
         else:
             uid = admin.auth.admin.create_user(
@@ -108,3 +110,12 @@ def test_uninvited_email_user_is_pending(project):
     stranger, _ = user(invited=False)
     row = admin.table("profiles").select("role").eq("id", stranger).execute().data[0]
     assert row["role"] == "pending"
+
+
+def test_invited_user_is_member(project):
+    # Supabase inserts the user first and sets invited_at in a later UPDATE, so
+    # the role cannot be decided on insert alone.
+    admin, user = project
+    invited, _ = user()
+    row = admin.table("profiles").select("role").eq("id", invited).execute().data[0]
+    assert row["role"] == "member"

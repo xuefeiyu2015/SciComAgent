@@ -35,8 +35,14 @@ def store():
 
     url, key = _env()
     s = SupabaseStore(url, key)
+    # app_settings is one shared row: start the contract from empty and put the
+    # project's real settings back afterwards, so a test run leaves no trace.
+    settings = s._client.table("app_settings")
+    saved = settings.select("values").eq("id", 1).execute().data[0]["values"]
+    settings.update({"values": {}}).eq("id", 1).execute()
     yield s
     s._client.table("runs").delete().like("session_id", "ct_%").execute()
+    settings.update({"values": saved}).eq("id", 1).execute()
 
 
 @pytest.fixture

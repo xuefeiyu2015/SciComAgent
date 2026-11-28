@@ -11,6 +11,7 @@ Schema for accounts, per-user runs, quotas and files. There are two projects: `s
    supabase link --project-ref <project-ref>
    supabase db push            # applies migrations/*.sql
    ```
+   Without the CLI: paste each file in `migrations/` into the SQL editor, oldest first.
 3. Authentication → Providers: enable **Email** (magic link) and **Anonymous sign-ins**. Keep "Allow new users to
    sign up" **on**: the `handle_new_user` trigger makes uninvited email users `pending` (no access), so sign-up
    being open does not let strangers in, and turning it off would also block guests.

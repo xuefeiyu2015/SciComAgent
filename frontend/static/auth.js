@@ -13,6 +13,7 @@
  *   ready()    resolves once signed in (shows the dialog if not)
  *   token()    the current access token ('' if signed out)
  *   show()     open the sign-in dialog (e.g. on a 401)
+ *   sendLink() email a sign-in link (invited users only)
  *   tryDemo()  sign in as a guest
  *   signOut()
  */
@@ -84,8 +85,12 @@
   async function captchaToken(host) {
     if (!SITE_KEY) return undefined;
     const turnstile = await loadTurnstile();
+    // A fresh box each time: the email button and the demo button share one
+    // host, and a second widget rendered into the first would be stacked.
+    const box = document.createElement('div');
+    host.replaceChildren(box);
     return new Promise((resolve, reject) => {
-      turnstile.render(host, { sitekey: SITE_KEY, callback: resolve, 'error-callback': () => reject(new Error('captcha')) });
+      turnstile.render(box, { sitekey: SITE_KEY, callback: resolve, 'error-callback': () => reject(new Error('captcha')) });
     });
   }
 
@@ -96,6 +101,15 @@
     const captcha = await captchaToken(host);
     const { error } = await client.auth.signInAnonymously(captcha ? { options: { captchaToken: captcha } } : undefined);
     if (error) throw error;
+  }
+
+  // With CAPTCHA protection on, Supabase needs a token for the email link too.
+  async function sendLink(email, captchaHost) {
+    if (!client) return { error: new Error(text.unconfigured) };
+    const captcha = await captchaToken(captchaHost);
+    const options = { shouldCreateUser: false, emailRedirectTo: location.href.split('#')[0] };
+    if (captcha) options.captchaToken = captcha;
+    return client.auth.signInWithOtp({ email, options });
   }
 
   function show() {
@@ -130,10 +144,9 @@
       e.preventDefault();
       if (!client) return;
       status.textContent = text.checking;
-      const { error } = await client.auth.signInWithOtp({
-        email: input.value.trim(),
-        options: { shouldCreateUser: false, emailRedirectTo: location.href.split('#')[0] },
-      });
+      let error;
+      try { ({ error } = await sendLink(input.value.trim(), form.querySelector('.auth-captcha'))); }
+      catch (err) { error = err; }
       status.textContent = error ? (/signups?|not allowed|not found/i.test(error.message) ? text.notInvited : text.down) : text.sent;
     };
     form.querySelector('.auth-demo').onclick = async () => {
@@ -174,5 +187,5 @@
     return readyPromise;
   }
 
-  globalThis.SciAuth = { ready, token, show, tryDemo, signOut };
+  globalThis.SciAuth = { ready, token, show, sendLink, tryDemo, signOut };
 })();
