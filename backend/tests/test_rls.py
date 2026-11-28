@@ -39,19 +39,18 @@ def project():
 
     def user(invited: bool = True):
         email = f"rls-{uuid.uuid4().hex[:8]}@example.org"
-        password = uuid.uuid4().hex
         if invited:
             # An invite link, not an invite email: same server path (the user is
             # created, then marked invited), without spending the hourly email limit.
             uid = admin.auth.admin.generate_link({"type": "invite", "email": email}).user.id
-            admin.auth.admin.update_user_by_id(uid, {"password": password, "email_confirm": True})
         else:
-            uid = admin.auth.admin.create_user(
-                {"email": email, "password": password, "email_confirm": True}
-            ).user.id
+            uid = admin.auth.admin.create_user({"email": email, "email_confirm": True}).user.id
         made.append(uid)
+        # Sign in by redeeming a one-time link token: password and OTP sign-in
+        # are refused without a captcha token once CAPTCHA protection is on.
+        link = admin.auth.admin.generate_link({"type": "magiclink", "email": email})
         client = create_client(url, anon)
-        client.auth.sign_in_with_password({"email": email, "password": password})
+        client.auth.verify_otp({"token_hash": link.properties.hashed_token, "type": "magiclink"})
         return uid, client
 
     yield admin, user
@@ -88,7 +87,12 @@ def test_user_can_select_samples(project):
 def test_user_cannot_update_own_role(project):
     admin, user = project
     alice, alice_c = user()
-    alice_c.table("profiles").update({"role": "admin"}).eq("id", alice).execute()
+    # Refused outright (no UPDATE grant) or silently matched no row (no UPDATE
+    # policy): either way the role must not change.
+    try:
+        alice_c.table("profiles").update({"role": "admin"}).eq("id", alice).execute()
+    except Exception as err:
+        assert "42501" in str(err), err
     row = admin.table("profiles").select("role").eq("id", alice).execute().data[0]
     assert row["role"] == "member"
 

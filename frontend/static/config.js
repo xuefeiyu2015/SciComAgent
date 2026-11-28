@@ -5,6 +5,6 @@
  * this file: backend/webui/app.py answers /static/config.js itself from its
  * own environment. */
 globalThis.SCICOM_API_BASE = 'https://scicom-api.agents.turingplanet.ai';
-globalThis.SCICOM_SUPABASE_URL = '';
-globalThis.SCICOM_SUPABASE_ANON_KEY = '';
-globalThis.SCICOM_TURNSTILE_SITE_KEY = '';
+globalThis.SCICOM_SUPABASE_URL = 'https://kmjwfeuwjlacrjchvrzk.supabase.co';
+globalThis.SCICOM_SUPABASE_ANON_KEY = 'sb_publishable_7lzOxbyQ4S3BqulcC3Dk9w_O90wgHnX';
+globalThis.SCICOM_TURNSTILE_SITE_KEY = '0x4AAAAAAGWmZXveEqYwm8af';
