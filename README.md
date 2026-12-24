@@ -30,6 +30,13 @@ Tests: `uv run pytest -q --ignore=tests/faithfulness` (the faithfulness suite ca
   behind an **access key** (`backend/webui/access.py`). The key is entered once per browser and kept as an HttpOnly
   cookie for 30 days. Without a key configured, a hosted board API stays locked. A local run (loopback) has no gate.
 
+### Changing a hosted key
+
+Set it as a GitHub secret on this repo (Settings → Secrets and variables → Actions), using the same name, e.g.
+`GOOGLE_API_KEY`, then run **Actions → sync-secrets → Run workflow**. A push to `main` applies it too. No Railway access
+is needed. A key that isn't set here falls back to the platform's default, if there is one; remove yours and the next
+sync goes back to it. The names it sends are listed in `.github/workflows/sync-secrets.yml`.
+
 ## Review board (local web UI)
 
 A local page for the human half of the loop: it collects the run parameters,
