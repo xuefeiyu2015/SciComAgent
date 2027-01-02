@@ -7,7 +7,7 @@ THIN wrapper only, exactly like /mcp_server: every route marshals JSON into an
 Bound to LOOPBACK by default and deliberately so — these routes write the repo
 `.env`, read local files, and spend the operator's API budget. On any other
 address (HOST/PORT from the environment, e.g. hosted on Railway) every /api and
-/images route sits behind the access gate in webui/access.py.
+/images route needs a signed-in Supabase user (webui/auth.py).
 
 The pages themselves live in ../frontend (served by Vercel when hosted). When
 that folder is next to this one — a local checkout — this server serves them
@@ -18,11 +18,14 @@ Run with `python -m webui.app` (or `python webui/app.py`); open the printed URL.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import re
 import sys
+import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -38,19 +41,26 @@ import uvicorn  # noqa: E402
 from starlette.applications import Starlette  # noqa: E402
 from starlette.concurrency import run_in_threadpool  # noqa: E402
 from starlette.requests import Request  # noqa: E402
-from starlette.responses import FileResponse, JSONResponse, Response  # noqa: E402
+from starlette.responses import FileResponse, JSONResponse, RedirectResponse, Response  # noqa: E402
 from starlette.routing import Mount, Route  # noqa: E402
 from starlette.staticfiles import StaticFiles  # noqa: E402
 
-from webui import access  # noqa: E402
+from webui import auth  # noqa: E402
 
-from api import jobs, settings  # noqa: E402
+from api import admin, config_loader, jobs, outbox, quota, settings  # noqa: E402
+from api.identity import Role  # noqa: E402
+from api.ownership import can_act, can_read  # noqa: E402
+from api.run_assets import image_location  # noqa: E402
+from api.store import ReviewRecord, StoreUnavailable, UsageKind, get_store  # noqa: E402
+from api import uploads  # noqa: E402
+from api.uploads import store_upload  # noqa: E402
 from api.check import check_faithfulness  # noqa: E402
 from api.converse import converse  # noqa: E402
 from api.feedback import record_feedback  # noqa: E402
 from api.config_loader import ROLES, capabilities  # noqa: E402
 from api.highlight import locate_flags, locate_hedged  # noqa: E402
-from api.history import list_runs  # noqa: E402
+from api.history import list_runs, list_samples  # noqa: E402
+from api.identity import User  # noqa: E402
 from api.manifest import load_manifest  # noqa: E402
 from api.providers import (  # noqa: E402
     forget_models,
@@ -79,8 +89,6 @@ _log = logging.getLogger(__name__)
 _FRONTEND_DIR = _REPO_ROOT.parent / "frontend"
 _STATIC_DIR = _FRONTEND_DIR / "static"
 _I18N_PATH = Path(__file__).resolve().parent / "i18n.json"
-_UPLOAD_DIR = _REPO_ROOT / "outputs" / "uploads"
-_REVIEW_DIR = _REPO_ROOT / "outputs" / "reviews"
 _IMAGES_DIR = _REPO_ROOT / "outputs" / "images"
 
 # `StaticFiles(directory=...)` (below, the `/images` mount) raises at
@@ -100,6 +108,50 @@ _SAFE_NAME_RE = re.compile(r"[^0-9A-Za-z._一-鿿-]+")
 
 _HOST = os.environ.get("HOST", "127.0.0.1")
 _PORT = int(os.environ.get("PORT", "8080"))
+
+
+# --- who is calling -------------------------------------------------------------
+
+# The auth middleware (webui/auth.py) puts the signed-in User on every guarded
+# request; this is the one place routes read it from.
+
+def _owner(request: Request) -> User:
+    return auth.current_user(request)
+
+
+def _gone(session_id: str) -> _HttpError:
+    # One message for "never existed" and "not yours", so ids cannot be probed.
+    return _HttpError(
+        404,
+        f"No result for session {session_id}. The job expired, or the server "
+        "restarted while it was running — start a new run.",
+    )
+
+
+async def _require_read(request: Request, session_id: str) -> User:
+    user = _owner(request)
+    if not can_read(user, await run_in_threadpool(jobs.run_meta, session_id)):
+        raise _gone(session_id)
+    return user
+
+
+async def _require_act(request: Request, session_id: str) -> User:
+    user = _owner(request)
+    if not can_act(user, await run_in_threadpool(jobs.run_meta, session_id)):
+        raise _gone(session_id)
+    return user
+
+
+def _require_admin(request: Request) -> User:
+    user = _owner(request)
+    if not user.is_admin:
+        raise _HttpError(404, "Not found.")
+    return user
+
+
+async def _charge_call(request: Request) -> None:
+    """One paid model call that is not a run (converse, revise, recheck)."""
+    await run_in_threadpool(quota.charge, _owner(request), UsageKind.call)
 
 
 # --- error handling -----------------------------------------------------------
@@ -126,6 +178,27 @@ def _endpoint(handler: Callable) -> Callable:
             return await handler(request)
         except _HttpError as err:
             return JSONResponse({"error": err.message}, status_code=err.status)
+        except quota.QuotaRefusal as refusal:
+            return JSONResponse(
+                {
+                    "error": refusal.message_en,
+                    "code": "quota_exceeded",
+                    "kind": refusal.kind.value,
+                    "message_en": refusal.message_en,
+                    "message_zh": refusal.message_zh,
+                    "featured_sample": refusal.featured_sample,
+                },
+                status_code=429,
+            )
+        except StoreUnavailable:
+            return JSONResponse(
+                {
+                    "error": "The database is unreachable, so nothing was saved, started "
+                    "or charged. Try again in a minute.",
+                    "code": "store_unavailable",
+                },
+                status_code=503,
+            )
         except Exception as err:
             _log.exception("%s %s failed", request.method, request.url.path)
             return JSONResponse({"error": str(err)}, status_code=502)
@@ -178,8 +251,20 @@ async def index(request: Request) -> FileResponse:
 
 
 async def frontend_config(request: Request) -> Response:
-    """Served same-origin here, so the pages call this server's own /api."""
-    return Response("globalThis.SCICOM_API_BASE = '';\n", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
+    """Served same-origin here, so the pages call this server's own /api.
+
+    Also hands the page the PUBLIC sign-in settings from this server's env
+    (the anon key and Turnstile site key are public by design). The
+    service-role key is never written here.
+    """
+    values = {
+        "SCICOM_API_BASE": "",
+        "SCICOM_SUPABASE_URL": os.environ.get("SUPABASE_URL", ""),
+        "SCICOM_SUPABASE_ANON_KEY": os.environ.get("SUPABASE_ANON_KEY", ""),
+        "SCICOM_TURNSTILE_SITE_KEY": os.environ.get("TURNSTILE_SITE_KEY", ""),
+    }
+    body = "".join(f"globalThis.{k} = {json.dumps(v)};\n" for k, v in values.items())
+    return Response(body, media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
 
 @_endpoint
@@ -209,9 +294,9 @@ async def upload(request: Request) -> JSONResponse:
         raise _HttpError(415, "that does not look like a PDF (no %PDF- header)")
 
     name = _safe_name(request.headers.get("X-Filename", "")) or "upload.pdf"
-    _UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    path = _UPLOAD_DIR / f"{uuid.uuid4().hex[:8]}-{name}"
-    path.write_bytes(data)
+    path = await run_in_threadpool(
+        store_upload, _owner(request), uploads.UPLOAD_DIR, f"{uuid.uuid4().hex[:8]}-{name}", data
+    )
     return JSONResponse(
         {"source": str(path), "source_type": "pdf", "filename": name}
     )
@@ -236,7 +321,13 @@ async def generate(request: Request) -> JSONResponse:
             "reviewer in the sidebar before drafting.",
         )
 
-    return JSONResponse({"session_id": jobs.start(inp)})
+    # Records the run (503 if the database is down), charges it (429 past the
+    # limit), and only then starts it — see api.jobs._submit.
+    try:
+        session_id = await run_in_threadpool(lambda: jobs.start(inp, owner=_owner(request)))
+    except ValueError as err:
+        raise _HttpError(400, str(err)) from err
+    return JSONResponse({"session_id": session_id})
 
 
 @_endpoint
@@ -267,10 +358,12 @@ async def redraft_route(request: Request) -> JSONResponse:
             "reviewer in the sidebar before redrafting.",
         )
 
+    user = await _require_act(request, session_id)
     try:
-        return JSONResponse(
-            {"session_id": jobs.start_redraft(session_id, changes, allow_restate)}
+        new_id = await run_in_threadpool(
+            lambda: jobs.start_redraft(session_id, changes, allow_restate, owner=user)
         )
+        return JSONResponse({"session_id": new_id})
     except LookupError as err:
         raise _HttpError(404, str(err)) from err
     except ValueError as err:
@@ -279,7 +372,9 @@ async def redraft_route(request: Request) -> JSONResponse:
 
 @_endpoint
 async def job_status(request: Request) -> JSONResponse:
-    progress = jobs.status(request.path_params["session_id"])
+    session_id = request.path_params["session_id"]
+    await _require_read(request, session_id)
+    progress = jobs.status(session_id)
     return JSONResponse(progress.model_dump(mode="json"))
 
 
@@ -287,7 +382,8 @@ async def job_status(request: Request) -> JSONResponse:
 async def job_result(request: Request) -> JSONResponse:
     """The run's output plus, per platform, where each flag sits in the text."""
     session_id = request.path_params["session_id"]
-    out = jobs.result(session_id)
+    await _require_read(request, session_id)
+    out = await run_in_threadpool(jobs.result, session_id)
     if out is None:
         raise _HttpError(
             404,
@@ -366,6 +462,7 @@ async def revise(request: Request) -> JSONResponse:
     if not sentence:
         raise _HttpError(400, "nothing to revise: 'sentence' is empty")
 
+    await _charge_call(request)
     revised = await run_in_threadpool(
         revise_sentence,
         sentence,
@@ -398,6 +495,8 @@ async def converse_route(request: Request) -> JSONResponse:
     ledger = [_model(Claim, item, "claim") for item in body.get("ledger", [])]
     flags = [_model(OverreachFlag, item, "flag") for item in body.get("flags", [])]
     session_id = str(body.get("session_id", "")).strip()
+    if session_id:
+        await _require_act(request, session_id)
     inp = _conversing_input(session_id, body)
     transcript = [
         {"role": str(t.get("role", "you")), "text": str(t.get("text", ""))}
@@ -410,6 +509,7 @@ async def converse_route(request: Request) -> JSONResponse:
     ]
     glossary = _model(Glossary, body.get("glossary") or {}, "glossary")
 
+    await _charge_call(request)
     reply = await run_in_threadpool(
         converse,
         message, drafts, ledger, flags, inp, transcript,
@@ -459,6 +559,7 @@ async def recheck(request: Request) -> JSONResponse:
     ledger = [_model(Claim, item, "claim") for item in body.get("ledger", [])]
     language = _enum(Language, body.get("language", "zh"), "language")
 
+    await _charge_call(request)
     flags = await run_in_threadpool(check_faithfulness, draft, ledger, {}, language)
     located, unlocated = locate_flags(draft, [_as_overreach(f, draft.platform) for f in flags])
     return JSONResponse(
@@ -490,36 +591,117 @@ def _as_overreach(flag, platform: Platform) -> OverreachFlag:
 
 @_endpoint
 async def save(request: Request) -> JSONResponse:
-    """Write the reviewed post to outputs/reviews/ as plain text.
+    """Save the human's review of a run: the edited post and their decisions.
 
-    One `.txt` per platform, carrying the human's edits and nothing else: no
-    provenance, no Markdown, no `(c17)` citations. The ledger did its job during
-    review; what gets saved is the post. Never publishes anywhere.
+    One row per platform in the database (`reviews`), and the plain text back
+    to the browser for download — carrying the human's edits and nothing else:
+    no provenance, no Markdown, no `(c17)` citations. Never publishes anywhere.
     """
     body = await _json_body(request)
+    session_id = str(body.get("session_id", "")).strip()
+    if not session_id:
+        raise _HttpError(400, "nothing to save: 'session_id' is empty")
+    user = await _require_act(request, session_id)
     out = _model(AgentOutput, body.get("result"), "result")
-    name = _safe_name(str(body.get("filename", "")))
-    if not name:
-        raise _HttpError(
-            400,
-            "that filename cannot be used — give a plain name with no folders "
-            "or '..' in it (everything is saved under outputs/reviews/)",
-        )
+    decisions = body.get("decisions") if isinstance(body.get("decisions"), dict) else {}
 
-    _REVIEW_DIR.mkdir(parents=True, exist_ok=True)
-    written = [
-        _write(f"{name}.{draft.platform.value}.txt", render_text(out, platform=draft.platform))
+    texts = {
+        draft.platform.value: render_text(out, platform=draft.platform).rstrip() + "\n"
         for draft in out.platform_outputs
+    }
+    now = time.time()
+    for platform, text in texts.items():
+        chosen = decisions.get(platform)
+        record = ReviewRecord(
+            session_id=session_id, user_id=user.id, platform=platform,
+            decisions=chosen if isinstance(chosen, dict) else {},
+            text=text, updated_at=now,
+        )
+        await run_in_threadpool(get_store().save_review, record)
+    return JSONResponse({"saved": sorted(texts), "texts": texts})
+
+
+@_endpoint
+async def run_review(request: Request) -> JSONResponse:
+    session_id = request.path_params["session_id"]
+    await _require_read(request, session_id)
+    meta = await run_in_threadpool(jobs.run_meta, session_id)
+    reviews = [
+        r for r in await run_in_threadpool(get_store().get_reviews, session_id)
+        if r.user_id == meta.owner_id
     ]
-    if not written:  # nothing drafted -> save the reason rather than an empty file
-        written = [_write(f"{name}.txt", render_text(out))]
-    return JSONResponse({"written": written})
+    return JSONResponse({"reviews": [r.model_dump(mode="json") for r in reviews]})
 
 
-def _write(filename: str, text: str) -> str:
-    path = _REVIEW_DIR / filename
-    path.write_text(text.rstrip() + "\n", encoding="utf-8")
-    return str(path)
+@_endpoint
+async def save_conversation(request: Request) -> JSONResponse:
+    """Keep the conversation under a run, so it is there when the run is reopened."""
+    body = await _json_body(request)
+    session_id = str(body.get("session_id", "")).strip()
+    user = await _require_act(request, session_id)
+    messages = [
+        {"role": str(m.get("role", "")), "text": str(m.get("text", ""))}
+        for m in body.get("messages") or [] if isinstance(m, dict)
+    ]
+    await run_in_threadpool(get_store().save_conversation, session_id, user.id, messages)
+    return JSONResponse({"saved": len(messages)})
+
+
+@_endpoint
+async def run_conversation(request: Request) -> JSONResponse:
+    session_id = request.path_params["session_id"]
+    await _require_read(request, session_id)
+    messages = await run_in_threadpool(get_store().get_conversation, session_id)
+    return JSONResponse({"messages": messages or []})
+
+
+@_endpoint
+async def run_progress(request: Request) -> JSONResponse:
+    """The steps a run went through, with timings — what the demo replay plays."""
+    session_id = request.path_params["session_id"]
+    await _require_read(request, session_id)
+    return JSONResponse({"progress": await run_in_threadpool(jobs.progress_of, session_id)})
+
+
+@_endpoint
+async def me(request: Request) -> JSONResponse:
+    """Who is signed in, their limits and today's usage, and the featured sample."""
+    user = _owner(request)
+
+    def gather() -> dict[str, Any]:
+        return {
+            "id": user.id,
+            "email": user.email,
+            "role": user.role.value,
+            "is_anonymous": user.is_anonymous,
+            "limits": {k.value: v for k, v in quota.limits_for(user).items()},
+            "usage_today": {k.value: v for k, v in quota.usage_today(user).items()},
+            "runs_left": quota.runs_left(user),
+            "featured_sample": quota.featured_sample(),
+        }
+
+    return JSONResponse(await run_in_threadpool(gather))
+
+
+async def image(request: Request) -> Response:
+    """One generated image, for whoever may read its run.
+
+    The local file when this server still has it, else a short-lived signed
+    Storage URL (after a redeploy). 404 alike for "missing" and "not yours".
+    """
+    session_id = request.path_params["session_id"]
+    file = request.path_params["file"]
+    user = _owner(request)
+    meta = await run_in_threadpool(jobs.run_meta, session_id)
+    if not can_read(user, meta):
+        return JSONResponse({"error": "Not found."}, status_code=404)
+    found = await run_in_threadpool(image_location, _IMAGES_DIR, session_id, file, meta.owner_id)
+    if found is None:
+        return JSONResponse({"error": "Not found."}, status_code=404)
+    kind, where = found
+    if kind == "url":
+        return RedirectResponse(where, status_code=307)
+    return FileResponse(where, headers={"Cache-Control": "no-cache"})
 
 
 def _safe_name(raw: str) -> str:
@@ -564,7 +746,15 @@ async def feedback_route(request: Request) -> JSONResponse:
     is a 400. The Langfuse send is network I/O, so it runs off the event loop.
     """
     fb = _model(FeedbackInput, await _json_body(request), "feedback")
+    user = _owner(request)
+    meta = await run_in_threadpool(jobs.run_meta, fb.session_id)
+    if meta is not None and not can_read(user, meta):
+        raise _gone(fb.session_id)
     result = await run_in_threadpool(record_feedback, fb, "web")
+    if meta is not None:
+        await run_in_threadpool(
+            get_store().save_feedback, fb.session_id, user.id, fb.model_dump(mode="json")
+        )
     return JSONResponse(result.model_dump(mode="json"))
 
 
@@ -572,17 +762,22 @@ async def feedback_route(request: Request) -> JSONResponse:
 async def history(request: Request) -> JSONResponse:
     """Past runs, newest first — the rail's way back to earlier work.
 
-    A view over the mirrors api.jobs already writes; reopening one needs no new
-    route, since `/api/job/{id}/result` serves a mirrored run with its spans.
-    There is deliberately no delete route: pruning removes the operator's own
-    files and belongs in a script they run, not behind a URL anything on
-    localhost could reach.
+    The caller's own runs (admin: `?everyone=1` for all), plus the shared
+    sample runs. Reopening one needs no new route: `/api/job/{id}/result`
+    serves a stored run with its spans.
     """
     try:
         limit = max(1, min(int(request.query_params.get("limit", 50)), 200))
     except ValueError:
         limit = 50
-    return JSONResponse({"runs": [r.model_dump(mode="json") for r in list_runs(limit)]})
+    everyone = request.query_params.get("everyone") in {"1", "true"}
+    user = _owner(request)
+    runs = await run_in_threadpool(list_runs, user, limit, everyone)
+    samples = await run_in_threadpool(list_samples)
+    return JSONResponse({
+        "runs": [r.model_dump(mode="json") for r in runs],
+        "samples": [r.model_dump(mode="json") for r in samples],
+    })
 
 
 @_endpoint
@@ -622,6 +817,7 @@ async def providers(request: Request) -> JSONResponse:
 
 @_endpoint
 async def write_models(request: Request) -> JSONResponse:
+    _require_admin(request)
     body = await _json_body(request)
     try:
         settings.write_models(body.get("models") or {})
@@ -637,6 +833,7 @@ async def write_models(request: Request) -> JSONResponse:
 
 @_endpoint
 async def write_sources(request: Request) -> JSONResponse:
+    _require_admin(request)
     body = await _json_body(request)
     settings.write_search_sources(list(body.get("sources") or []))
     return JSONResponse({"search_sources": settings.read_search_sources()})
@@ -644,6 +841,7 @@ async def write_sources(request: Request) -> JSONResponse:
 
 @_endpoint
 async def verify(request: Request) -> JSONResponse:
+    _require_admin(request)
     """Prove each role really works, with one tiny live call apiece."""
     body = await _json_body(request)
     roles = body.get("roles") or list(ROLES)
@@ -656,6 +854,69 @@ async def verify(request: Request) -> JSONResponse:
 
 
 # --- app ----------------------------------------------------------------------
+
+# --- admin ------------------------------------------------------------------------
+# Every admin route answers 404 to anyone else, so their existence is not advertised.
+
+def _usage_map(raw: Any) -> dict[UsageKind, int | None]:
+    if not isinstance(raw, dict):
+        raise _HttpError(400, "expected an object of limits like {\"run\": 5}")
+    out: dict[UsageKind, int | None] = {}
+    for key, value in raw.items():
+        try:
+            out[UsageKind(key)] = None if value is None else int(value)
+        except (ValueError, TypeError) as err:
+            raise _HttpError(400, f"bad limit {key!r}: {value!r}") from err
+    return out
+
+
+@_endpoint
+async def admin_users(request: Request) -> JSONResponse:
+    _require_admin(request)
+    return JSONResponse({"users": await run_in_threadpool(admin.list_users)})
+
+
+@_endpoint
+async def admin_update_user(request: Request) -> JSONResponse:
+    _require_admin(request)
+    body = await _json_body(request)
+    role = _enum(Role, body["role"], "role") if body.get("role") else None
+    limits = _usage_map(body["limits"]) if "limits" in body else None
+    try:
+        profile = await run_in_threadpool(
+            admin.update_user, request.path_params["user_id"], role, limits
+        )
+    except LookupError as err:
+        raise _HttpError(404, str(err)) from err
+    except ValueError as err:
+        raise _HttpError(400, str(err)) from err
+    return JSONResponse(profile.model_dump(mode="json"))
+
+
+@_endpoint
+async def admin_samples(request: Request) -> JSONResponse:
+    _require_admin(request)
+    body = await _json_body(request)
+    session_id = str(body.get("session_id", "")).strip()
+    try:
+        await run_in_threadpool(
+            admin.set_sample, session_id, bool(body.get("sample")), bool(body.get("featured"))
+        )
+    except LookupError as err:
+        raise _HttpError(404, str(err)) from err
+    return JSONResponse({"ok": True, "featured_sample": await run_in_threadpool(quota.featured_sample)})
+
+
+@_endpoint
+async def admin_demo_cap(request: Request) -> JSONResponse:
+    _require_admin(request)
+    if request.method == "POST":
+        values = {k: v for k, v in _usage_map(await _json_body(request)).items() if v is not None}
+        cap = await run_in_threadpool(admin.set_demo_cap, values)
+    else:
+        cap = await run_in_threadpool(admin.get_demo_cap)
+    return JSONResponse({k.value: v for k, v in cap.items()})
+
 
 class _RevalidatingStatic(StaticFiles):
     """Serve the page assets with `no-cache`.
@@ -673,8 +934,7 @@ class _RevalidatingStatic(StaticFiles):
 
 
 routes = [
-    *access.routes,
-    access.session_route(_HOST),
+    *auth.routes,
     Route("/api/agent", agent),
     Route("/api/upload", upload, methods=["POST"]),
     Route("/api/generate", generate, methods=["POST"]),
@@ -693,13 +953,19 @@ routes = [
     Route("/api/settings/models", write_models, methods=["POST"]),
     Route("/api/settings/sources", write_sources, methods=["POST"]),
     Route("/api/settings/verify", verify, methods=["POST"]),
-    # Serves outputs/images/<session_id>/<file>.png so the board can show what
-    # api/assets.py wrote. Containment (no path outside outputs/images/, no
-    # `..`/absolute/symlink escape) comes entirely from StaticFiles itself —
-    # the same mechanism that already protects /static — plus the access gate
-    # (webui/access.py) on any non-loopback address. No hand-rolled path
-    # joining happens here or anywhere else in this module.
-    Mount("/images", _RevalidatingStatic(directory=str(_IMAGES_DIR)), name="images"),
+    Route("/api/me", me),
+    Route("/api/admin/users", admin_users),
+    Route("/api/admin/users/{user_id}", admin_update_user, methods=["POST"]),
+    Route("/api/admin/samples", admin_samples, methods=["POST"]),
+    Route("/api/admin/demo-cap", admin_demo_cap, methods=["GET", "POST"]),
+    Route("/api/conversation", save_conversation, methods=["POST"]),
+    Route("/api/run/{session_id}/review", run_review),
+    Route("/api/run/{session_id}/conversation", run_conversation),
+    Route("/api/run/{session_id}/progress", run_progress),
+    # A run's images, for whoever may read the run (local file, else a signed
+    # Storage URL). Path params never contain "/", and api.run_assets refuses
+    # anything else that could leave the run's own folder.
+    Route("/images/{session_id}/{file}", image, name="images"),
 ]
 
 if _FRONTEND_DIR.is_dir():
@@ -710,7 +976,45 @@ if _FRONTEND_DIR.is_dir():
         Mount("/static", _RevalidatingStatic(directory=str(_STATIC_DIR)), name="static"),
     ]
 
-app = Starlette(routes=routes, middleware=access.middleware(_HOST))
+# Finished runs that could not reach the database wait in api.outbox; push them
+# up once at startup and then every few minutes until they are all in.
+_OUTBOX_SYNC_S = 300
+
+
+def _sync_outbox_forever(stop: threading.Event) -> None:
+    while True:
+        try:
+            outbox.flush(get_store())
+        except Exception:
+            _log.exception("outbox sync failed")
+        if stop.wait(_OUTBOX_SYNC_S):
+            return
+
+
+def _load_settings_overlay() -> None:
+    """Model and search settings saved in the database win over the YAML."""
+    try:
+        config_loader.set_overlay(get_store().read_app_settings())
+    except StoreUnavailable as err:
+        _log.warning("could not load settings from the database (%s); using the YAML", err)
+
+
+@contextlib.asynccontextmanager
+async def _lifespan(app: Starlette):
+    await run_in_threadpool(_load_settings_overlay)
+    stop = threading.Event()
+    worker = threading.Thread(
+        target=_sync_outbox_forever, args=(stop,), name="outbox-sync", daemon=True
+    )
+    worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        worker.join(timeout=5)
+
+
+app = Starlette(routes=routes, middleware=auth.middleware(), lifespan=_lifespan)
 
 
 def main() -> None:

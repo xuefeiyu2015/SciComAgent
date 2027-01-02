@@ -19,6 +19,7 @@ work, and the platform (railpack.json) uses the latter.
 from __future__ import annotations
 
 import importlib
+import os
 import sys
 from typing import Literal
 from pathlib import Path
@@ -37,7 +38,9 @@ from mcp.server.transport_security import TransportSecuritySettings  # noqa: E40
 from starlette.requests import Request  # noqa: E402
 from starlette.responses import JSONResponse  # noqa: E402
 
-from api import jobs  # noqa: E402
+from api import jobs, quota  # noqa: E402
+from api.identity import Role, User  # noqa: E402
+from api.store import StoreUnavailable, UsageKind, get_store  # noqa: E402
 from api.check import check_faithfulness  # noqa: E402
 from api.config_loader import capabilities  # noqa: E402
 from api.feedback import record_feedback  # noqa: E402
@@ -74,6 +77,78 @@ _MAX_WAIT_S = 25
 
 # Server name mirrors agent.yaml.
 mcp = FastMCP("scicomm-agent")
+
+
+# --- the MCP service user --------------------------------------------------------
+# MCP callers (the fleet gateway, other agents) have no browser to sign in with.
+# Every run they start belongs to ONE service account, SCICOM_MCP_USER_ID, with
+# its own limits; the gateway is the auth boundary in front of /mcp. The job
+# tools only ever see that account's runs — a board user's session_id reads as
+# unknown here.
+
+class _NoServiceUser(Exception):
+    pass
+
+
+def _mcp_user() -> User:
+    user_id = os.environ.get("SCICOM_MCP_USER_ID", "").strip()
+    if not user_id:
+        raise _NoServiceUser(
+            "MCP is not configured with a service user (SCICOM_MCP_USER_ID), so it "
+            "cannot start or read runs."
+        )
+    profile = get_store().get_profile(user_id)
+    return User(
+        id=user_id,
+        email=profile.email if profile else "",
+        role=profile.role if profile else Role.pending,
+    )
+
+
+def _mine(session_id: str) -> bool:
+    """Whether this run belongs to the MCP service user."""
+    try:
+        user_id = _mcp_user().id
+        meta = jobs.run_meta(session_id)
+    except (_NoServiceUser, StoreUnavailable):
+        return False
+    return meta is not None and meta.owner_id == user_id
+
+
+def _refusal(exc: Exception) -> AgentOutput | None:
+    """A known reason not to run, as a failed result; None for anything else."""
+    if isinstance(exc, quota.QuotaRefusal):
+        return AgentOutput(
+            status=Status.failed,
+            notices=[Notice(code=NoticeCode.quota_exceeded, message=exc.message_en)],
+        )
+    if isinstance(exc, StoreUnavailable):
+        return AgentOutput(
+            status=Status.failed,
+            notices=[Notice(
+                code=NoticeCode.store_unavailable,
+                message="The database is unreachable, so nothing was started or charged. Try again shortly.",
+            )],
+        )
+    if isinstance(exc, _NoServiceUser):
+        return AgentOutput(
+            status=Status.failed, notices=[Notice(code=NoticeCode.fetch_error, message=str(exc))]
+        )
+    return None
+
+
+def _unknown(session_id: str) -> AgentOutput:
+    return AgentOutput(
+        status=Status.failed,
+        session_id=session_id or "",
+        notices=[Notice(
+            code=NoticeCode.unknown_session,
+            message=(
+                "No result for that session_id. The job expired, or was started by another "
+                "server instance / before a restart. Call `generate` again."
+            ),
+        )],
+    )
 
 
 @mcp.tool()
@@ -133,8 +208,11 @@ def generate(
             background=background,
             images=images,
         )
-        session_id = jobs.start(inp)
+        session_id = jobs.start(inp, owner=_mcp_user(), channel="mcp")
     except Exception as exc:  # never crash the tool — surface as a failed result
+        refused = _refusal(exc)
+        if refused is not None:
+            return refused
         return AgentOutput(
             status=Status.failed,
             notices=[
@@ -231,11 +309,15 @@ def redraft(
         "background": background,
         "images": images,
     }
+    if not _mine(session_id):
+        return _unknown(session_id)
     try:
         new_id = jobs.start_redraft(
             session_id,
             {k: v for k, v in changes.items() if v is not None},
             allow_restate=from_ledger,
+            owner=_mcp_user(),
+            channel="mcp",
         )
     except LookupError as exc:
         return AgentOutput(
@@ -243,6 +325,9 @@ def redraft(
             notices=[Notice(code=NoticeCode.unknown_session, message=str(exc))],
         )
     except Exception as exc:  # never crash the tool — surface as a failed result
+        refused = _refusal(exc)
+        if refused is not None:
+            return refused
         return AgentOutput(
             status=Status.failed,
             notices=[
@@ -297,6 +382,12 @@ def job_status(session_id: str) -> JobProgress:
     Args:
         session_id: the id returned by `generate`.
     """
+    if not _mine(session_id):
+        return JobProgress(
+            session_id=session_id or "",
+            state=JobState.lost,
+            message="No such job for this caller. Call `generate` again.",
+        )
     try:
         return jobs.status(session_id)
     except Exception as exc:  # never crash the tool
@@ -364,8 +455,10 @@ def illustrate(session_id: str, images: ImageMode, force: bool = False) -> Agent
         for them. Any other unexpected failure is caught below and returned
         the same way, so this tool never raises.
     """
+    if not _mine(session_id):
+        return _unknown(session_id)
     try:
-        return jobs.illustrate_session(session_id, images, force=force)
+        return jobs.illustrate_session(session_id, images, force=force, owner=_mcp_user())
     except Exception as exc:  # never crash the tool — surface as a failed result
         return AgentOutput(
             status=Status.failed,
@@ -383,6 +476,8 @@ def _collect(session_id: str, kind: JobKind | None = None) -> AgentOutput:
     not, so for it the registry is asked. Either way the finished result is
     announced exactly once.
     """
+    if not _mine(session_id):
+        return _unknown(session_id)
     try:
         out = jobs.result(session_id)
     except Exception as exc:  # never crash the tool
@@ -506,8 +601,12 @@ def extract_ledger(
             language=language,
             background=False,  # no drafting downstream -> no background search
         )
+        quota.charge(_mcp_user(), UsageKind.call)
         out = extract_ledger_preview(inp)
     except Exception as exc:  # never crash the tool — surface as a failed result
+        refused = _refusal(exc)
+        if refused is not None:
+            return refused
         return AgentOutput(
             status=Status.failed,
             notices=[
@@ -538,6 +637,16 @@ def check_draft(
         language: language of the draft and ledger `claim` text; flags are
             written in this language.
     """
+    try:
+        quota.charge(_mcp_user(), UsageKind.call)
+    except Exception as exc:
+        # An empty list would read as "no problems found" — say it was not checked.
+        refused = _refusal(exc)
+        reason = refused.notices[0].message if refused is not None else str(exc)
+        return [CheckFlag(
+            issue=f"Not checked — {reason} (usage limit or configuration).",
+            suggestion="Ask the admin to raise the limit, or try again tomorrow.",
+        )]
     try:
         return check_faithfulness(draft, ledger, {}, language)
     except Exception:  # never crash the tool — an audit that errored found nothing

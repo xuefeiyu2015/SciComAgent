@@ -41,6 +41,28 @@ from api.schema import (
 )
 
 
+import pytest  # noqa: E402
+
+from api.identity import Role  # noqa: E402
+from api.store import get_store  # noqa: E402
+
+_MCP_ID = "u-mcp-service"
+
+
+@pytest.fixture(autouse=True)
+def _service_user(monkeypatch):
+    """A configured MCP service user; these tests use made-up ids, so every run
+    reads as that user's. Isolation itself is tested in test_mcp_accounts.py."""
+    from api.jobs import RunMeta
+    from api.schema import JobKind
+
+    monkeypatch.setenv("SCICOM_MCP_USER_ID", _MCP_ID)
+    get_store().update_profile(_MCP_ID, email="mcp@example.org", role=Role.admin)
+    monkeypatch.setattr(
+        jobs, "run_meta", lambda sid: RunMeta(owner_id=_MCP_ID, is_sample=False, kind=JobKind.run)
+    )
+
+
 def _accepting(fn):
     """Adapt a 1-arg fake pipeline `run` to the (inp, on_event=...) signature."""
 
@@ -105,7 +127,7 @@ def test_images_flag_passes_through(monkeypatch):
 def test_need_pdf_returns_clear_message_without_crashing(monkeypatch):
     monkeypatch.setattr(
         jobs, "run",
-        _accepting(lambda inp: AgentOutput(
+        _accepting(lambda inp, **kw: AgentOutput(
             status=Status.failed,
             notices=[Notice(code=NoticeCode.need_pdf, message="paywalled (HTTP 403)")],
         )),
@@ -120,7 +142,7 @@ def test_need_pdf_returns_clear_message_without_crashing(monkeypatch):
 
 
 def test_tool_never_crashes_on_pipeline_error(monkeypatch):
-    def boom(inp):
+    def boom(inp, **kw):
         raise RuntimeError("model provider down")
 
     monkeypatch.setattr(jobs, "run", _accepting(boom))
@@ -167,7 +189,7 @@ def test_extract_ledger_delegates_and_marshals(monkeypatch):
 def test_extract_ledger_never_crashes(monkeypatch):
     monkeypatch.setattr(
         server, "extract_ledger_preview",
-        lambda inp: (_ for _ in ()).throw(RuntimeError("provider down")),
+        lambda inp, **kw: (_ for _ in ()).throw(RuntimeError("provider down")),
     )
     out = extract_ledger(source="x", source_type=SourceType.url)
     assert out.status == Status.failed
@@ -277,7 +299,7 @@ def test_generate_returns_a_session_handle_when_the_run_outlasts_the_wait(
 
 def test_generate_returns_the_result_inline_when_it_finishes_in_time(monkeypatch):
     monkeypatch.setattr(jobs, "run", _accepting(
-        lambda inp: AgentOutput(
+        lambda inp, **kw: AgentOutput(
             status=Status.needs_review,
             platform_outputs=[PlatformOutput(platform=Platform.news, body="b")],
         )
@@ -294,7 +316,7 @@ def test_wait_seconds_is_clamped(monkeypatch):
     captured = {}
     monkeypatch.setattr(jobs, "wait", lambda sid, timeout: captured.setdefault(
         "timeout", timeout) or True)
-    monkeypatch.setattr(jobs, "start", lambda inp: "j_x_1")
+    monkeypatch.setattr(jobs, "start", lambda inp, **kw: "j_x_1")
     monkeypatch.setattr(jobs, "result", lambda sid: AgentOutput())
 
     generate(source="s", source_type=SourceType.url, wait_seconds=600)
@@ -312,7 +334,7 @@ def test_redraft_passes_only_the_settings_that_were_given(monkeypatch):
     seen = {}
     monkeypatch.setattr(
         jobs, "start_redraft",
-        lambda sid, changes, allow_restate=False:
+        lambda sid, changes, allow_restate=False, **kw:
         seen.update(sid=sid, changes=changes) or "j_x_2",
     )
     monkeypatch.setattr(jobs, "wait", lambda sid, timeout: True)
@@ -333,7 +355,7 @@ def test_redraft_passes_images_through_the_changes_dict(monkeypatch):
     seen = {}
     monkeypatch.setattr(
         jobs, "start_redraft",
-        lambda sid, changes, allow_restate=False:
+        lambda sid, changes, allow_restate=False, **kw:
         seen.update(sid=sid, changes=changes) or "j_x_2",
     )
     monkeypatch.setattr(jobs, "wait", lambda sid, timeout: True)
@@ -359,7 +381,7 @@ def test_redraft_changing_only_images_generates_images_and_reuses_the_ledger(
     ledger = [Claim(id="c1", claim="x", source_evidence="e", qualifier="q")]
 
     monkeypatch.setattr(jobs, "run", _accepting(
-        lambda inp: AgentOutput(
+        lambda inp, **kw: AgentOutput(
             status=Status.needs_review,
             platform_outputs=[PlatformOutput(platform=Platform.news, body="b")],
             claim_ledger=ledger,
@@ -412,7 +434,7 @@ def test_redraft_changing_only_images_generates_images_and_reuses_the_ledger(
 def test_redraft_hands_back_its_own_session_id(monkeypatch):
     """Poll the redraft, not the run it came from."""
     monkeypatch.setattr(jobs, "start_redraft",
-                        lambda sid, changes, allow_restate=False: "j_x_2")
+                        lambda sid, changes, allow_restate=False, **kw: "j_x_2")
     monkeypatch.setattr(jobs, "wait", lambda sid, timeout: False)
 
     out = redraft(session_id="j_x_1", language="en", wait_seconds=0)
@@ -423,7 +445,7 @@ def test_redraft_hands_back_its_own_session_id(monkeypatch):
 
 
 def test_redrafting_a_run_that_is_gone_says_to_start_over(monkeypatch):
-    def lost(sid, changes, allow_restate=False):
+    def lost(sid, changes, allow_restate=False, **kw):
         raise LookupError("No such job here: call `generate` again.")
 
     monkeypatch.setattr(jobs, "start_redraft", lost)
@@ -436,7 +458,7 @@ def test_redrafting_a_run_that_is_gone_says_to_start_over(monkeypatch):
 
 
 def test_redraft_never_crashes(monkeypatch):
-    def boom(sid, changes, allow_restate=False):
+    def boom(sid, changes, allow_restate=False, **kw):
         raise RuntimeError("the registry is on fire")
 
     monkeypatch.setattr(jobs, "start_redraft", boom)
@@ -460,7 +482,7 @@ def test_illustrate_delegates_and_marshals(monkeypatch):
     is assembled here — session_id/mode/force pass straight through."""
     captured = {}
 
-    def fake_illustrate_session(session_id, mode, force=False):
+    def fake_illustrate_session(session_id, mode, force=False, **kw):
         captured.update(session_id=session_id, mode=mode, force=force)
         return AgentOutput(
             status=Status.needs_review,
@@ -489,7 +511,7 @@ def test_illustrate_against_a_finished_run_produces_images_without_redrafting(
         raise AssertionError("illustrate must not redraft")
 
     monkeypatch.setattr(jobs, "run", _accepting(
-        lambda inp: AgentOutput(
+        lambda inp, **kw: AgentOutput(
             status=Status.needs_review,
             platform_outputs=[PlatformOutput(platform=Platform.news, body="b")],
             claim_ledger=[Claim(id="c1", claim="x", source_evidence="e", qualifier="q")],
@@ -550,7 +572,7 @@ def test_illustrate_on_a_malformed_or_unsafe_session_id_fails_without_raising():
 
 
 def test_illustrate_never_crashes_on_an_unexpected_error(monkeypatch):
-    def boom(session_id, mode, force=False):
+    def boom(session_id, mode, force=False, **kw):
         raise RuntimeError("the renderer is on fire")
 
     monkeypatch.setattr(jobs, "illustrate_session", boom)
@@ -613,7 +635,7 @@ def test_no_tool_raises_on_a_none_session_id():
 def test_generate_is_unaffected_by_the_none_session_id_fix(monkeypatch):
     """The fix touches only failure paths; a real run still reports its own id."""
     monkeypatch.setattr(jobs, "run", _accepting(
-        lambda inp: AgentOutput(status=Status.needs_review)
+        lambda inp, **kw: AgentOutput(status=Status.needs_review)
     ))
     out = generate(source="s", source_type=SourceType.url, wait_seconds=5)
     assert out.session_id
@@ -622,7 +644,7 @@ def test_generate_is_unaffected_by_the_none_session_id_fix(monkeypatch):
 
 def test_job_status_reports_progress(monkeypatch):
     monkeypatch.setattr(jobs, "run", _accepting(
-        lambda inp: AgentOutput(status=Status.needs_review)
+        lambda inp, **kw: AgentOutput(status=Status.needs_review)
     ))
 
     out = generate(source="s", source_type=SourceType.url, wait_seconds=5)
@@ -640,7 +662,7 @@ def test_job_status_on_unknown_session_says_lost():
 
 def test_job_result_returns_the_finished_output(monkeypatch):
     monkeypatch.setattr(jobs, "run", _accepting(
-        lambda inp: AgentOutput(
+        lambda inp, **kw: AgentOutput(
             status=Status.needs_review,
             platform_outputs=[PlatformOutput(platform=Platform.xhs, body="b")],
         )
@@ -678,7 +700,7 @@ def test_async_tools_are_registered():
 def test_a_finished_result_carries_a_notice_that_it_is_finished(monkeypatch):
     """A silently-complete payload left a human watching a page that was done."""
     monkeypatch.setattr(jobs, "run", _accepting(
-        lambda inp: AgentOutput(
+        lambda inp, **kw: AgentOutput(
             status=Status.needs_review,
             platform_outputs=[PlatformOutput(platform=Platform.news, body="b")],
         )
@@ -695,7 +717,7 @@ def test_a_finished_result_carries_a_notice_that_it_is_finished(monkeypatch):
 def test_the_finished_notice_survives_a_later_job_result(monkeypatch):
     """The host that polls is the one that most needs telling."""
     monkeypatch.setattr(jobs, "run", _accepting(
-        lambda inp: AgentOutput(status=Status.ok, claim_ledger=[
+        lambda inp, **kw: AgentOutput(status=Status.ok, claim_ledger=[
             Claim(claim="c", source_evidence="e", qualifier="q")])
     ))
 
@@ -707,7 +729,7 @@ def test_the_finished_notice_survives_a_later_job_result(monkeypatch):
 
 def test_a_finished_redraft_is_announced_as_a_redraft(monkeypatch):
     monkeypatch.setattr(jobs, "start_redraft",
-                        lambda sid, changes, allow_restate=False: "j_x_2")
+                        lambda sid, changes, allow_restate=False, **kw: "j_x_2")
     monkeypatch.setattr(jobs, "wait", lambda sid, timeout: True)
     monkeypatch.setattr(jobs, "result", lambda sid: AgentOutput(
         status=Status.needs_review,
@@ -741,7 +763,7 @@ def test_a_run_still_going_is_not_announced_as_finished(monkeypatch):
 
 def test_a_failed_run_is_not_announced_as_finished(monkeypatch):
     monkeypatch.setattr(jobs, "run", _accepting(
-        lambda inp: AgentOutput(
+        lambda inp, **kw: AgentOutput(
             status=Status.failed,
             notices=[Notice(code=NoticeCode.fetch_error, message="unreachable")],
         )

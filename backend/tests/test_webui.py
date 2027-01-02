@@ -17,6 +17,8 @@ from pathlib import Path
 import pytest
 from starlette.testclient import TestClient
 
+from tests.conftest import MEMBER, auth_headers
+
 from api.schema import (
     AgentInput,
     AgentOutput,
@@ -63,13 +65,24 @@ _RESULT = AgentOutput(
 _GENERATE = {"source": "https://arxiv.org/abs/1706.03762", "source_type": "url"}
 
 
+@pytest.fixture(autouse=True)
+def _every_run_is_mine(monkeypatch):
+    """These tests stub `jobs` with made-up ids; ownership is tested in
+    test_webui_accounts.py, so here every run belongs to the signed-in member."""
+    from api.jobs import RunMeta
+    from api.schema import JobKind
+
+    monkeypatch.setattr(
+        webui.jobs, "run_meta", lambda sid: RunMeta(owner_id=MEMBER.id, is_sample=False, kind=JobKind.run)
+    )
+
+
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     """A test client whose writes land in tmp_path and whose /api is stubbed."""
-    monkeypatch.setattr(webui, "_UPLOAD_DIR", tmp_path / "uploads")
-    monkeypatch.setattr(webui, "_REVIEW_DIR", tmp_path / "reviews")
+    monkeypatch.setattr(webui.uploads, "UPLOAD_DIR", tmp_path / "uploads")
     monkeypatch.setattr(webui.settings, "drafter_reviewer_distinct", lambda: True)
-    with TestClient(webui.app) as test_client:
+    with TestClient(webui.app, headers=auth_headers()) as test_client:
         yield test_client
 
 
@@ -103,7 +116,7 @@ def test_upload_rejects_an_oversize_file(client, monkeypatch):
 # --- generate -----------------------------------------------------------------
 
 def test_generate_starts_a_job_and_returns_its_session_id(client, monkeypatch):
-    monkeypatch.setattr(webui.jobs, "start", lambda inp: "j_test_1")
+    monkeypatch.setattr(webui.jobs, "start", lambda inp, **kw: "j_test_1")
 
     resp = client.post("/api/generate", json=_GENERATE)
 
@@ -114,7 +127,7 @@ def test_generate_starts_a_job_and_returns_its_session_id(client, monkeypatch):
 def test_generate_is_blocked_when_drafter_and_reviewer_are_the_same(client, monkeypatch):
     monkeypatch.setattr(webui.settings, "drafter_reviewer_distinct", lambda: False)
     started = []
-    monkeypatch.setattr(webui.jobs, "start", lambda inp: started.append(inp) or "j")
+    monkeypatch.setattr(webui.jobs, "start", lambda inp, **kw: started.append(inp) or "j")
 
     resp = client.post("/api/generate", json=_GENERATE)
 
@@ -124,7 +137,7 @@ def test_generate_is_blocked_when_drafter_and_reviewer_are_the_same(client, monk
 
 
 def test_generate_rejects_an_out_of_range_dial(client, monkeypatch):
-    monkeypatch.setattr(webui.jobs, "start", lambda inp: "j")
+    monkeypatch.setattr(webui.jobs, "start", lambda inp, **kw: "j")
 
     resp = client.post("/api/generate", json={**_GENERATE, "liveliness": 9})
 
@@ -166,40 +179,33 @@ def test_a_lost_session_is_reported_not_a_server_error(client, monkeypatch):
 
 # --- save ---------------------------------------------------------------------
 
-def test_save_writes_one_clean_text_file_per_platform(client, tmp_path):
+def test_save_returns_one_clean_text_per_platform(client):
     resp = client.post(
         "/api/save",
-        json={"filename": "attention", "result": json.loads(_RESULT.model_dump_json())},
+        json={"session_id": "j_a_1", "result": json.loads(_RESULT.model_dump_json())},
     )
 
     assert resp.status_code == 200
-    written = tmp_path / "reviews" / "attention.news.txt"
-    assert written.exists()
-    text = written.read_text(encoding="utf-8")
+    text = resp.json()["texts"]["news"]
     assert "该疗法治愈了癌症。" in text     # the reviewed prose
     assert "依据清单" not in text          # no provenance
     assert "丢失限定词" not in text         # no flags
 
 
-def test_saved_text_carries_no_ledger_citations(client, tmp_path):
+def test_saved_text_carries_no_ledger_citations(client):
     cited = json.loads(_RESULT.model_dump_json())
     cited["platform_outputs"][0]["body"] = "肿瘤体积缩小了23% (c1)。"
 
-    client.post("/api/save", json={"filename": "cited", "result": cited})
+    text = client.post("/api/save", json={"session_id": "j_a_1", "result": cited}).json()["texts"]["news"]
 
-    text = (tmp_path / "reviews" / "cited.news.txt").read_text(encoding="utf-8")
     assert "c1" not in text
     assert "肿瘤体积缩小了23%。" in text
 
 
-def test_save_refuses_a_filename_that_escapes_the_reviews_directory(client, tmp_path):
-    resp = client.post(
-        "/api/save",
-        json={"filename": "../../etc/passwd", "result": json.loads(_RESULT.model_dump_json())},
-    )
+def test_save_needs_a_session(client):
+    resp = client.post("/api/save", json={"result": json.loads(_RESULT.model_dump_json())})
 
     assert resp.status_code == 400
-    assert not (tmp_path.parent / "etc").exists()
 
 
 # --- settings -----------------------------------------------------------------
@@ -385,12 +391,12 @@ def test_the_board_keeps_its_own_address(client):
 
 
 def test_history_lists_past_runs(client, monkeypatch):
-    from api import jobs as jobs_module
+    from api.store import get_store
+    from tests.store_contract import make_run
 
-    jobs_module.jobs_dir().mkdir(parents=True, exist_ok=True)
-    (jobs_module.jobs_dir() / "j_hist_1.json").write_text(
-        _RESULT.model_dump_json(), encoding="utf-8"
-    )
+    get_store().save_run(make_run(
+        "j_hist_1", MEMBER.id, 0.0, output=_RESULT.model_dump(mode="json"),
+    ))
 
     runs = client.get("/api/history").json()["runs"]
 
@@ -501,7 +507,7 @@ def test_redraft_starts_a_new_run_and_returns_its_id(client, monkeypatch):
     seen = {}
     monkeypatch.setattr(
         webui.jobs, "start_redraft",
-        lambda sid, changes, restate=False: seen.update(sid=sid, changes=changes) or "j_a_2",
+        lambda sid, changes, restate=False, **kw: seen.update(sid=sid, changes=changes) or "j_a_2",
     )
 
     body = client.post(
@@ -513,7 +519,7 @@ def test_redraft_starts_a_new_run_and_returns_its_id(client, monkeypatch):
 
 
 def test_redrafting_a_run_that_is_gone_is_a_404(client, monkeypatch):
-    def lost(sid, changes, restate=False):
+    def lost(sid, changes, restate=False, **kw):
         raise LookupError("No such job: call generate again.")
 
     monkeypatch.setattr(webui.jobs, "start_redraft", lost)
@@ -525,7 +531,7 @@ def test_redrafting_a_run_that_is_gone_is_a_404(client, monkeypatch):
 
 
 def test_redrafting_nothing_is_a_400(client, monkeypatch):
-    def nothing(sid, changes, restate=False):
+    def nothing(sid, changes, restate=False, **kw):
         raise ValueError("nothing to redraft")
 
     monkeypatch.setattr(webui.jobs, "start_redraft", nothing)
@@ -590,19 +596,11 @@ _BOARD_JS = _FRONTEND_STATIC / "board.js"
 
 @pytest.fixture
 def images_client(tmp_path, monkeypatch):
-    """The live `/images` mount, pointed at a throwaway `outputs/images/` tree.
-
-    The mount is built at IMPORT time, so rebinding `webui._IMAGES_DIR` would
-    not reach it. Redirecting the already-constructed `StaticFiles` is what
-    keeps these tests on the real route and the real class — the containment
-    under test is Starlette's, and a hand-built stand-in would not test it.
-    """
-    mount = next(r for r in webui.routes if getattr(r, "name", "") == "images")
+    """The live `/images` route, pointed at a throwaway `outputs/images/` tree."""
     root = tmp_path / "outputs" / "images"
     root.mkdir(parents=True)
-    monkeypatch.setattr(mount.app, "directory", str(root))
-    monkeypatch.setattr(mount.app, "all_directories", [str(root)])
-    with TestClient(webui.app) as test_client:
+    monkeypatch.setattr(webui, "_IMAGES_DIR", root)
+    with TestClient(webui.app, headers=auth_headers()) as test_client:
         yield test_client, root
 
 
@@ -615,7 +613,6 @@ def test_the_images_mount_serves_a_file_under_outputs_images(images_client):
 
     assert resp.status_code == 200
     assert resp.content == b"\x89PNG\r\n\x1a\nfake"
-    # The mount reuses _RevalidatingStatic rather than a second static class.
     assert resp.headers["cache-control"] == "no-cache"
 
 
@@ -1127,7 +1124,7 @@ def test_a_chosen_images_value_reaches_agent_input(mode, client, monkeypatch):
     assert posted["images"] == mode
 
     seen = []
-    monkeypatch.setattr(webui.jobs, "start", lambda inp: seen.append(inp) or "j")
+    monkeypatch.setattr(webui.jobs, "start", lambda inp, **kw: seen.append(inp) or "j")
     resp = client.post("/api/generate", json=posted)
 
     assert resp.status_code == 200
@@ -1149,7 +1146,7 @@ def test_choosing_off_posts_exactly_what_the_board_posted_before(client, monkeyp
     }, separators=(",", ":"))
 
     seen = []
-    monkeypatch.setattr(webui.jobs, "start", lambda inp: seen.append(inp) or "j")
+    monkeypatch.setattr(webui.jobs, "start", lambda inp, **kw: seen.append(inp) or "j")
     resp = client.post("/api/generate", json=json.loads(body))
 
     assert resp.status_code == 200
@@ -1171,7 +1168,7 @@ def test_the_redraft_slip_carries_the_images_dial_into_the_changes(client, monke
     seen = []
     monkeypatch.setattr(
         webui.jobs, "start_redraft",
-        lambda session_id, changes, allow_restate: seen.append(changes) or "j2",
+        lambda session_id, changes, allow_restate, **kw: seen.append(changes) or "j2",
     )
     resp = client.post("/api/redraft", json=posted)
 

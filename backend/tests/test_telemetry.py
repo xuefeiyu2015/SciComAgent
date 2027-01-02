@@ -102,6 +102,16 @@ def test_job_trace_tags_the_session(fake_client, monkeypatch):
     fake_client.flush.assert_called_once()
 
 
+def test_job_trace_carries_the_user(fake_client, monkeypatch):
+    import langfuse
+
+    propagate = MagicMock()
+    monkeypatch.setattr(langfuse, "propagate_attributes", propagate)
+    with telemetry.job_trace("j_1", "run", user_id="u-1"):
+        pass
+    assert propagate.call_args.kwargs["user_id"] == "u-1"
+
+
 def test_job_trace_swallows_telemetry_failures(fake_client):
     fake_client.start_as_current_observation.side_effect = RuntimeError("langfuse down")
     ran = []
@@ -224,9 +234,12 @@ def test_a_job_is_traced_and_scored(fake_client, monkeypatch):
 
     propagate = MagicMock()
     monkeypatch.setattr(langfuse, "propagate_attributes", propagate)
-    sid = jobs.start(AgentInput(source_type="url", source="https://example.org/p"))
+    from tests.conftest import MEMBER
+
+    sid = jobs.start(AgentInput(source_type="url", source="https://example.org/p"), owner=MEMBER)
     assert jobs.wait(sid, 10)
     assert propagate.call_args.kwargs["session_id"] == sid
+    assert propagate.call_args.kwargs["user_id"] == MEMBER.id
     names = {c.kwargs["name"] for c in fake_client.create_score.call_args_list}
     assert "status" in names
 
@@ -238,6 +251,8 @@ def test_telemetry_outage_does_not_fail_a_job(fake_client, monkeypatch):
     fake_client.start_as_current_observation.side_effect = RuntimeError("langfuse down")
     fake_client.create_score.side_effect = RuntimeError("langfuse down")
     monkeypatch.setattr(jobs, "run", lambda inp, on_event=None: AgentOutput(status=Status.ok))
-    sid = jobs.start(AgentInput(source_type="url", source="https://example.org/p"))
+    from tests.conftest import MEMBER
+
+    sid = jobs.start(AgentInput(source_type="url", source="https://example.org/p"), owner=MEMBER)
     assert jobs.wait(sid, 10)
     assert jobs.result(sid).status is Status.ok

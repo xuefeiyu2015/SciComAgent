@@ -8,8 +8,8 @@ reporting for ids this process has never heard of.
 
 from __future__ import annotations
 
+import functools
 import threading
-from pathlib import Path
 
 import pytest
 
@@ -32,12 +32,19 @@ from api.schema import (
     SourceType,
     Status,
 )
+from api.store import StoreUnavailable
+from tests.conftest import ADMIN
+
+
+# ADMIN: unlimited, so the registry tests can start as many jobs as they need.
+_start = functools.partial(jobs.start, owner=ADMIN)
+_redraft = functools.partial(jobs.start_redraft, owner=ADMIN)
+_illustrate = functools.partial(jobs.illustrate_session, owner=ADMIN)
 
 
 @pytest.fixture(autouse=True)
-def _clean_registry(tmp_path, monkeypatch):
-    """Isolate each test: empty registry, results mirrored into tmp_path."""
-    monkeypatch.setattr(jobs, "_JOBS_DIR", tmp_path / "jobs")
+def _clean_registry():
+    """Isolate each test: empty registry (the store is fresh per test)."""
     with jobs._LOCK:
         jobs._JOBS.clear()
     yield
@@ -99,7 +106,7 @@ def _stub_illustrate(monkeypatch, images=None, extra_notices=None):
 def test_start_returns_a_session_id_and_finishes(monkeypatch):
     _stub_run(monkeypatch, lambda inp, on_event=None: _finished())
 
-    session_id = jobs.start(_input())
+    session_id = _start(_input())
     assert session_id
     assert jobs.wait(session_id, 5) is True
 
@@ -112,7 +119,7 @@ def test_start_returns_a_session_id_and_finishes(monkeypatch):
 def test_result_carries_the_session_id(monkeypatch):
     _stub_run(monkeypatch, lambda inp, on_event=None: _finished())
 
-    session_id = jobs.start(_input())
+    session_id = _start(_input())
     jobs.wait(session_id, 5)
 
     assert jobs.result(session_id).session_id == session_id
@@ -126,7 +133,7 @@ def test_wait_times_out_while_still_running(monkeypatch):
         return _finished()
 
     _stub_run(monkeypatch, slow)
-    session_id = jobs.start(_input())
+    session_id = _start(_input())
     try:
         assert jobs.wait(session_id, 0.05) is False
         assert jobs.status(session_id).state in (JobState.queued, JobState.running)
@@ -140,7 +147,7 @@ def test_pipeline_crash_is_reported_not_raised(monkeypatch):
         raise RuntimeError("pipeline exploded")
 
     _stub_run(monkeypatch, boom)
-    session_id = jobs.start(_input())
+    session_id = _start(_input())
     assert jobs.wait(session_id, 5) is True
 
     assert jobs.status(session_id).state is JobState.failed
@@ -161,7 +168,7 @@ def test_progress_events_update_status_and_partials(monkeypatch):
         return _finished()
 
     _stub_run(monkeypatch, emitting)
-    session_id = jobs.start(_input())
+    session_id = _start(_input())
     jobs.wait(session_id, 5)
 
     progress = jobs.status(session_id)
@@ -182,7 +189,7 @@ def test_partial_result_is_readable_mid_run(monkeypatch):
         return _finished()
 
     _stub_run(monkeypatch, emitting)
-    session_id = jobs.start(_input())
+    session_id = _start(_input())
     try:
         assert seen_ledger.wait(5)
         partial = jobs.result(session_id)
@@ -204,7 +211,7 @@ def test_the_source_card_is_kept_so_the_paper_can_be_redrafted(monkeypatch):
         return _finished()
 
     _stub_run(monkeypatch, emitting)
-    session_id = jobs.start(_input())
+    session_id = _start(_input())
     jobs.wait(session_id, 5)
 
     assert jobs.read_card(session_id) == card
@@ -214,7 +221,7 @@ def test_a_run_that_recorded_no_card_reads_none(monkeypatch):
     """Runs mirrored before the sidecar existed must stay loadable."""
     _stub_run(monkeypatch, lambda inp, on_event=None: _finished())
 
-    session_id = jobs.start(_input())
+    session_id = _start(_input())
     jobs.wait(session_id, 5)
 
     assert jobs.read_card(session_id) is None
@@ -222,17 +229,14 @@ def test_a_run_that_recorded_no_card_reads_none(monkeypatch):
     assert jobs.read_card("../../etc/passwd") is None
 
 
-def test_an_unwritable_card_never_sinks_the_run(monkeypatch):
-    def explode(path, *a, **k):
-        raise OSError("read-only filesystem")
-
+def test_an_unsavable_run_never_sinks_the_job(monkeypatch, memory_store):
     def emitting(inp, on_event=None):
         on_event(ProgressEvent(stage="ledger", ledger=[], card={"a": 1}))
+        memory_store.down = True  # the database goes away mid-run
         return _finished()
 
-    monkeypatch.setattr(Path, "write_text", explode)
     _stub_run(monkeypatch, emitting)
-    session_id = jobs.start(_input())
+    session_id = _start(_input())
     jobs.wait(session_id, 5)
 
     assert jobs.status(session_id).state is JobState.done
@@ -248,7 +252,7 @@ def _finish_a_run(monkeypatch, card=None, **input_kw):
         return _finished()
 
     _stub_run(monkeypatch, emitting)
-    session_id = jobs.start(_input(**input_kw))
+    session_id = _start(_input(**input_kw))
     jobs.wait(session_id, 5)
     return session_id
 
@@ -262,7 +266,7 @@ def test_a_redraft_reopens_the_paper_and_gets_its_own_id(monkeypatch):
         return _finished()
 
     monkeypatch.setattr(jobs, "redraft", fake_redraft)
-    second = jobs.start_redraft(first, {"language": "en"})
+    second = _redraft(first, {"language": "en"})
     jobs.wait(second, 5)
 
     assert second != first
@@ -281,11 +285,11 @@ def test_a_redraft_is_itself_redraftable(monkeypatch):
         lambda prev, before, after, card, on_event=None, allow_restate=False: _finished(),
     )
 
-    second = jobs.start_redraft(first, {"language": "en"})
+    second = _redraft(first, {"language": "en"})
     jobs.wait(second, 5)
 
     assert jobs.read_request(second).language is Language.en
-    third = jobs.start_redraft(second, {"platforms": ["xhs"]})
+    third = _redraft(second, {"platforms": ["xhs"]})
     jobs.wait(third, 5)
     assert jobs.read_request(third).platforms == [Platform.xhs]
 
@@ -297,7 +301,7 @@ def test_a_redraft_never_overwrites_what_was_reviewed(monkeypatch):
         lambda prev, before, after, card, on_event=None, allow_restate=False: _finished(),
     )
 
-    second = jobs.start_redraft(first, {"liveliness": 5})
+    second = _redraft(first, {"liveliness": 5})
     jobs.wait(second, 5)
 
     assert jobs.status(first).state is JobState.done
@@ -314,7 +318,7 @@ def test_a_redraft_cannot_change_the_paper(monkeypatch):
         seen.update(after=after) or _finished(),
     )
 
-    second = jobs.start_redraft(
+    second = _redraft(
         first, {"language": "en", "source": "http://some-other-paper"}
     )
     jobs.wait(second, 5)
@@ -326,21 +330,21 @@ def test_a_redraft_of_nothing_is_refused(monkeypatch):
     first = _finish_a_run(monkeypatch)
 
     with pytest.raises(ValueError):
-        jobs.start_redraft(first, {"source": "http://elsewhere"})
+        _redraft(first, {"source": "http://elsewhere"})
     with pytest.raises(ValueError):
-        jobs.start_redraft(first, {})
+        _redraft(first, {})
 
 
 def test_an_out_of_range_dial_is_refused_before_anything_starts(monkeypatch):
     first = _finish_a_run(monkeypatch)
 
     with pytest.raises(ValueError):
-        jobs.start_redraft(first, {"liveliness": 99})
+        _redraft(first, {"liveliness": 99})
 
 
 def test_redrafting_a_run_this_process_lost_says_so():
     with pytest.raises(LookupError, match="generate"):
-        jobs.start_redraft("j_other_deadbeef", {"language": "en"})
+        _redraft("j_other_deadbeef", {"language": "en"})
 
 
 def test_a_run_still_drafting_cannot_be_redrafted(monkeypatch):
@@ -353,11 +357,11 @@ def test_a_run_still_drafting_cannot_be_redrafted(monkeypatch):
         return _finished()
 
     _stub_run(monkeypatch, slow)
-    session_id = jobs.start(_input())
+    session_id = _start(_input())
     try:
         assert started.wait(5)
         with pytest.raises(LookupError, match="still drafting"):
-            jobs.start_redraft(session_id, {"language": "en"})
+            _redraft(session_id, {"language": "en"})
     finally:
         release.set()
         jobs.wait(session_id, 5)
@@ -381,14 +385,14 @@ def test_id_from_another_instance_is_reported_lost():
     assert "instance" in progress.message.lower()
 
 
-# --- disk mirror ------------------------------------------------------------
+# --- persistence ------------------------------------------------------------
 
 def test_finished_result_survives_registry_loss(monkeypatch):
     _stub_run(monkeypatch, lambda inp, on_event=None: _finished())
-    session_id = jobs.start(_input())
+    session_id = _start(_input())
     jobs.wait(session_id, 5)
 
-    with jobs._LOCK:  # simulate a process restart: memory gone, disk intact
+    with jobs._LOCK:  # simulate a process restart: memory gone, database intact
         jobs._JOBS.clear()
 
     recovered = jobs.result(session_id)
@@ -397,16 +401,29 @@ def test_finished_result_survives_registry_loss(monkeypatch):
     assert jobs.status(session_id).state is JobState.done
 
 
-def test_mirror_failure_never_sinks_the_job(monkeypatch):
-    """The platform filesystem may be read-only; a job must still complete."""
+def test_store_and_outbox_failure_never_sinks_the_job(monkeypatch):
+    """Database down AND an unwritable disk: the job must still complete."""
     _stub_run(monkeypatch, lambda inp, on_event=None: _finished())
 
     def explode(*a, **kw):
+        raise StoreUnavailable("down")
+
+    def disk_full(*a, **kw):
         raise OSError("read-only file system")
 
-    monkeypatch.setattr(jobs, "_mirror_to_disk", explode)
+    real_save = jobs.get_store().save_run
+    calls = []
 
-    session_id = jobs.start(_input())
+    def save_once_then_fail(rec):
+        calls.append(rec.status)
+        if len(calls) > 1:
+            explode()
+        real_save(rec)
+
+    monkeypatch.setattr(jobs.get_store(), "save_run", save_once_then_fail)
+    monkeypatch.setattr(jobs.outbox, "write", disk_full)
+
+    session_id = _start(_input())
     assert jobs.wait(session_id, 5) is True
     assert jobs.status(session_id).state is JobState.done
 
@@ -419,7 +436,7 @@ def test_registry_is_capped(monkeypatch):
 
     ids = []
     for _ in range(5):
-        session_id = jobs.start(_input())
+        session_id = _start(_input())
         jobs.wait(session_id, 5)
         ids.append(session_id)
 
@@ -435,7 +452,7 @@ def test_notice_is_recorded_on_the_running_handle(monkeypatch):
     release = threading.Event()
     _stub_run(monkeypatch, lambda inp, on_event=None: (release.wait(5), _finished())[1])
 
-    session_id = jobs.start(_input())
+    session_id = _start(_input())
     try:
         partial = jobs.result(session_id)
         assert partial.status is Status.running
@@ -473,7 +490,7 @@ def test_prelude_steps_matches_the_stages_the_pipeline_emits():
 def test_a_finished_run_says_so_in_words_a_host_can_relay(monkeypatch):
     """`done` alone read like every other stage line; a human waited through it."""
     _stub_run(monkeypatch, lambda inp, on_event=None: _finished())
-    session_id = jobs.start(_input())
+    session_id = _start(_input())
     jobs.wait(session_id, 5)
 
     progress = jobs.status(session_id)
@@ -492,7 +509,7 @@ def test_a_finished_redraft_says_it_was_a_redraft(monkeypatch):
         lambda prev, before, after, card, on_event=None, allow_restate=False: _finished(),
     )
 
-    second = jobs.start_redraft(first, {"language": "en"})
+    second = _redraft(first, {"language": "en"})
     jobs.wait(second, 5)
     progress = jobs.status(second)
 
@@ -506,7 +523,7 @@ def test_a_failed_run_is_never_announced_as_finished(monkeypatch):
         raise RuntimeError("pipeline exploded")
 
     _stub_run(monkeypatch, boom)
-    session_id = jobs.start(_input())
+    session_id = _start(_input())
     jobs.wait(session_id, 5)
 
     assert "finished" not in jobs.status(session_id).message.lower()
@@ -522,7 +539,7 @@ def test_execute_hands_work_the_session_id_and_stays_generic(monkeypatch):
         seen["session_id"] = session_id
         return _finished()
 
-    session_id = jobs._submit(_input(), work)
+    session_id = jobs._submit(_input(), work, owner=ADMIN)
     jobs.wait(session_id, 5)
 
     assert seen["session_id"] == session_id
@@ -532,7 +549,7 @@ def test_images_are_skipped_when_mode_is_off(monkeypatch):
     calls = _stub_illustrate(monkeypatch)
     _stub_run(monkeypatch, lambda inp, on_event=None: _finished())
 
-    session_id = jobs.start(_input(images=ImageMode.off))
+    session_id = _start(_input(images=ImageMode.off))
     jobs.wait(session_id, 5)
 
     assert calls == []
@@ -549,7 +566,7 @@ def test_images_are_skipped_when_the_run_failed(monkeypatch):
         )
 
     _stub_run(monkeypatch, failing)
-    session_id = jobs.start(_input(images=ImageMode.cover))
+    session_id = _start(_input(images=ImageMode.cover))
     jobs.wait(session_id, 5)
 
     assert calls == []
@@ -561,7 +578,7 @@ def test_images_are_skipped_when_the_run_has_no_claims(monkeypatch):
     calls = _stub_illustrate(monkeypatch)
     _stub_run(monkeypatch, lambda inp, on_event=None: AgentOutput(status=Status.no_claims))
 
-    session_id = jobs.start(_input(images=ImageMode.all))
+    session_id = _start(_input(images=ImageMode.all))
     jobs.wait(session_id, 5)
 
     assert calls == []
@@ -572,7 +589,7 @@ def test_images_are_generated_when_mode_is_enabled_and_the_run_succeeded(monkeyp
     calls = _stub_illustrate(monkeypatch)
     _stub_run(monkeypatch, lambda inp, on_event=None: _finished())
 
-    session_id = jobs.start(_input(images=ImageMode.cover))
+    session_id = _start(_input(images=ImageMode.cover))
     jobs.wait(session_id, 5)
 
     assert len(calls) == 1
@@ -589,7 +606,7 @@ def test_a_missing_card_does_not_stop_illustrate_from_being_called(monkeypatch):
     calls = _stub_illustrate(monkeypatch)
     _stub_run(monkeypatch, lambda inp, on_event=None: _finished())
 
-    session_id = jobs.start(_input(images=ImageMode.cover))
+    session_id = _start(_input(images=ImageMode.cover))
     jobs.wait(session_id, 5)
 
     assert calls[0]["card"] == {}
@@ -608,7 +625,7 @@ def test_one_images_progress_event_flows_through_on_event(monkeypatch):
     _stub_illustrate(monkeypatch)
     _stub_run(monkeypatch, lambda inp, on_event=None: _finished())
 
-    session_id = jobs.start(_input(images=ImageMode.cover))
+    session_id = _start(_input(images=ImageMode.cover))
     jobs.wait(session_id, 5)
 
     assert stages.count("images") == 1
@@ -618,8 +635,8 @@ def test_steps_total_gets_one_more_step_only_when_images_are_enabled(monkeypatch
     _stub_illustrate(monkeypatch)
     _stub_run(monkeypatch, lambda inp, on_event=None: _finished())
 
-    off_id = jobs.start(_input(images=ImageMode.off))
-    cover_id = jobs.start(_input(images=ImageMode.cover))
+    off_id = _start(_input(images=ImageMode.off))
+    cover_id = _start(_input(images=ImageMode.cover))
     jobs.wait(off_id, 5)
     jobs.wait(cover_id, 5)
 
@@ -650,21 +667,21 @@ def test_the_images_event_reaches_steps_total_exactly_via_the_clamp(monkeypatch)
     _stub_illustrate(monkeypatch)
     _stub_run(monkeypatch, emitting)
 
-    session_id = jobs.start(_input(images=ImageMode.cover))
+    session_id = _start(_input(images=ImageMode.cover))
     jobs.wait(session_id, 5)
 
     assert seen["steps_done"] == seen["steps_total"] == jobs._PRELUDE_STEPS + 1 + 1
 
 
-def test_the_mirrored_result_contains_the_populated_images_list(monkeypatch):
+def test_the_stored_result_contains_the_populated_images_list(monkeypatch):
     asset = ImageAsset(kind=ImageKind.cover, claim_id="", path="cover.png", alt="a")
     _stub_illustrate(monkeypatch, images=[asset])
     _stub_run(monkeypatch, lambda inp, on_event=None: _finished())
 
-    session_id = jobs.start(_input(images=ImageMode.cover))
+    session_id = _start(_input(images=ImageMode.cover))
     jobs.wait(session_id, 5)
 
-    with jobs._LOCK:  # simulate a restart: force result() to read the mirror
+    with jobs._LOCK:  # simulate a restart: force result() to read the store
         jobs._JOBS.clear()
 
     assert jobs.result(session_id).images == [asset]
@@ -678,7 +695,7 @@ def test_an_image_failure_leaves_the_job_done_not_failed(monkeypatch):
     )
     _stub_run(monkeypatch, lambda inp, on_event=None: _finished())
 
-    session_id = jobs.start(_input(images=ImageMode.cover))
+    session_id = _start(_input(images=ImageMode.cover))
     jobs.wait(session_id, 5)
 
     assert jobs.status(session_id).state is JobState.done
@@ -696,7 +713,7 @@ def test_start_redraft_does_not_call_illustrate_when_after_images_is_off(monkeyp
         lambda prev, before, after, card, on_event=None, allow_restate=False: _finished(),
     )
 
-    second = jobs.start_redraft(first, {"liveliness": 5})
+    second = _redraft(first, {"liveliness": 5})
     jobs.wait(second, 5)
 
     assert calls == []
@@ -714,7 +731,7 @@ def test_start_redraft_chains_into_illustrate_when_after_images_is_enabled(monke
         lambda prev, before, after, card, on_event=None, allow_restate=False: _finished(),
     )
 
-    second = jobs.start_redraft(first, {"liveliness": 5})
+    second = _redraft(first, {"liveliness": 5})
     jobs.wait(second, 5)
 
     assert len(calls) == 1
@@ -732,11 +749,11 @@ def test_illustrate_session_calls_illustrate_with_the_runs_own_dials(monkeypatch
     calls = _stub_illustrate(monkeypatch)
     _stub_run(monkeypatch, lambda inp, on_event=None: _finished())
 
-    session_id = jobs.start(_input())  # images off; illustrate_session drives it explicitly
+    session_id = _start(_input())  # images off; illustrate_session drives it explicitly
     jobs.wait(session_id, 5)
     calls.clear()
 
-    out = jobs.illustrate_session(session_id, ImageMode.cover)
+    out = _illustrate(session_id, ImageMode.cover)
 
     assert out.status is not Status.failed
     assert len(calls) == 1
@@ -748,22 +765,22 @@ def test_illustrate_session_calls_illustrate_with_the_runs_own_dials(monkeypatch
     assert out.images
 
 
-def test_illustrate_session_rewrites_the_mirror(monkeypatch):
+def test_illustrate_session_rewrites_the_stored_run(monkeypatch):
     asset = ImageAsset(kind=ImageKind.cover, claim_id="", path="cover.png", alt="a")
     _stub_illustrate(monkeypatch, images=[asset])
     _stub_run(monkeypatch, lambda inp, on_event=None: _finished())
 
-    session_id = jobs.start(_input())
+    session_id = _start(_input())
     jobs.wait(session_id, 5)
-    jobs.illustrate_session(session_id, ImageMode.cover)
+    _illustrate(session_id, ImageMode.cover)
 
-    with jobs._LOCK:  # force a read from disk
+    with jobs._LOCK:  # force a read from the store
         jobs._JOBS.clear()
     assert jobs.result(session_id).images == [asset]
 
 
 def test_illustrate_session_on_an_unknown_session_id_reports_not_raises():
-    out = jobs.illustrate_session("j_nosuch_deadbeef", ImageMode.cover)
+    out = _illustrate("j_nosuch_deadbeef", ImageMode.cover)
 
     assert out.status is Status.failed
     assert out.session_id == "j_nosuch_deadbeef"
@@ -780,10 +797,10 @@ def test_illustrate_session_on_a_still_running_job_reports_not_raises(monkeypatc
         return _finished()
 
     _stub_run(monkeypatch, slow)
-    session_id = jobs.start(_input())
+    session_id = _start(_input())
     try:
         assert started.wait(5)
-        out = jobs.illustrate_session(session_id, ImageMode.cover)
+        out = _illustrate(session_id, ImageMode.cover)
 
         assert out.status is Status.failed
         assert "job_status" in out.notices[0].message
@@ -798,13 +815,17 @@ def test_illustrate_session_without_a_request_sidecar_falls_back_to_defaults(mon
     calls = _stub_illustrate(monkeypatch)
     _stub_run(monkeypatch, lambda inp, on_event=None: _finished())
 
-    session_id = jobs.start(_input())
+    session_id = _start(_input())
     jobs.wait(session_id, 5)
     calls.clear()
-    (jobs._REQUESTS_DIR / f"{session_id}.json").unlink()
+    with jobs._LOCK:  # a run stored before requests were recorded
+        jobs._JOBS.clear()
+    rec = jobs.get_store().get_run(session_id)
+    rec.request = None
+    jobs.get_store().save_run(rec)
     assert jobs.read_request(session_id) is None
 
-    out = jobs.illustrate_session(session_id, ImageMode.cover)
+    out = _illustrate(session_id, ImageMode.cover)
 
     assert out.status is not Status.failed
     assert calls[0]["language"] is Language.zh
@@ -816,12 +837,12 @@ def test_illustrate_session_without_a_card_sidecar_is_not_an_error(monkeypatch):
     calls = _stub_illustrate(monkeypatch)
     _stub_run(monkeypatch, lambda inp, on_event=None: _finished())
 
-    session_id = jobs.start(_input())  # no ledger event -> no card sidecar written
+    session_id = _start(_input())  # no ledger event -> no card sidecar written
     jobs.wait(session_id, 5)
     calls.clear()
     assert jobs.read_card(session_id) is None
 
-    out = jobs.illustrate_session(session_id, ImageMode.cover)
+    out = _illustrate(session_id, ImageMode.cover)
 
     assert calls[0]["card"] == {}
     assert not any(n.code is NoticeCode.image_error for n in out.notices)

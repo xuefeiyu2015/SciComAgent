@@ -9,6 +9,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/static/board.css">
+<link rel="stylesheet" href="/static/auth.css">
 </head>
 <body>
 
@@ -21,6 +22,11 @@
     </a>
     <button class="btn btn-lang" type="button" data-lang-switch data-i18n-title="lang.label">English</button>
   </header>
+
+  <div class="rail-me">
+    <span id="whoami" class="note"></span>
+    <button id="sign-out" class="btn btn-quiet btn-small" type="button" data-i18n="me.signOut"></button>
+  </div>
 
   <button id="open-settings" class="railbtn" type="button">
     <span class="gear" aria-hidden="true">⚙</span><span data-i18n="settings.open"></span>
@@ -64,6 +70,7 @@
       <button class="dlg-tab" role="tab" data-tab="models" data-i18n="settings.tabModels"></button>
       <button class="dlg-tab" role="tab" data-tab="keys" data-i18n="settings.tabKeys"></button>
       <button class="dlg-tab" role="tab" data-tab="search" data-i18n="settings.tabSearch"></button>
+      <button class="dlg-tab" role="tab" data-tab="admin" data-i18n="admin.tab" data-admin-only hidden></button>
     </div>
     <button id="close-settings" class="btn btn-quiet" type="button" data-i18n="settings.close"></button>
   </header>
@@ -85,6 +92,20 @@
   <section class="dlg-panel" data-panel="search" hidden>
     <p class="note" data-i18n="settings.sourcesNote"></p>
     <div id="sources" class="checkrow"></div>
+  </section>
+
+  <section class="dlg-panel" data-panel="admin" hidden>
+    <h3 data-i18n="admin.usersHead"></h3>
+    <p class="note" data-i18n="admin.usersNote"></p>
+    <div id="admin-users"></div>
+    <h3 data-i18n="admin.capHead"></h3>
+    <div id="admin-cap"></div>
+    <h3 data-i18n="admin.sampleHead"></h3>
+    <p class="note" data-i18n="admin.sampleNote"></p>
+    <div class="panel-actions">
+      <button id="mark-sample" class="btn" type="button" data-i18n="admin.markSample"></button>
+      <button id="mark-featured" class="btn btn-solid" type="button" data-i18n="admin.markFeatured"></button>
+    </div>
   </section>
 </div>
 
@@ -108,8 +129,10 @@
 <div id="toast" role="status" aria-live="polite" hidden></div>
 
 <script src="/static/config.js"></script>
-<script src="/static/gate.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script src="/static/auth.js"></script>
 <script src="/static/i18n.js"></script>
+<script src="/static/replay.js"></script>
 <script src="/static/board.js"></script>
 </body>
 </html>

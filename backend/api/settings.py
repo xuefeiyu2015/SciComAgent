@@ -28,6 +28,7 @@ from typing import Any
 
 import yaml
 
+from api import config_loader
 from api.config_loader import (
     ROLES,
     config_path,
@@ -100,15 +101,13 @@ def write_models(mapping: dict[str, dict[str, str]]) -> None:
     if unknown:
         raise ValueError(f"unknown model role(s) {unknown}; expected one of {ROLES}")
 
-    config = _load()
-    models = dict(config.get("models") or {})
+    models = dict(_load().get("models") or {})
     for role, spec in mapping.items():
         models[role] = {
             "provider": str(spec.get("provider", "") or ""),
             "model": str(spec.get("model", "") or ""),
         }
-    config["models"] = models
-    _save(config)
+    _write_section("models", models)
 
 
 def drafter_reviewer_distinct() -> bool:
@@ -164,12 +163,10 @@ def read_search_sources() -> list[str]:
 
 
 def write_search_sources(sources: list[str]) -> None:
-    """Set `search.sources`, leaving the rest of config alone."""
-    config = _load()
-    search = dict(config.get("search") or {})
+    """Set `search.sources`, leaving the rest of the search section alone."""
+    search = dict(_load().get("search") or {})
     search["sources"] = [str(item) for item in sources]
-    config["search"] = search
-    _save(config)
+    _write_section("search", search)
 
 
 # --- API keys -----------------------------------------------------------------
@@ -181,13 +178,35 @@ def key_status() -> dict[str, bool]:
 
 # --- config file --------------------------------------------------------------
 
+def _use_store() -> bool:
+    """Whether settings live in the database (a real store) or in the YAML.
+
+    The in-memory store is a local run without Supabase (and the test suite):
+    there the YAML stays the place settings are written, as before.
+    """
+    from api.store import get_store
+    from api.store_memory import MemoryStore
+
+    return not isinstance(get_store(), MemoryStore)
+
+
 def _load() -> dict[str, Any]:
-    """Read config/config.yaml fresh — a writer must never see a stale cache."""
-    path = config_path()
-    if not path.exists():
-        return {}
-    with path.open(encoding="utf-8") as fh:
-        return yaml.safe_load(fh) or {}
+    """The YAML read fresh, with the database overlay on top."""
+    return config_loader._merge(config_loader.read_yaml(config_path()), config_loader.overlay())
+
+
+def _write_section(name: str, value: Any) -> None:
+    """Persist one top-level section: to the database when it is real, else the YAML."""
+    if _use_store():
+        from api.store import get_store
+
+        store = get_store()
+        store.write_app_settings({name: value})
+        config_loader.set_overlay(store.read_app_settings())
+        return
+    config = config_loader.read_yaml(config_path())
+    config[name] = value
+    _save(config)
 
 
 def _save(config: dict[str, Any]) -> None:

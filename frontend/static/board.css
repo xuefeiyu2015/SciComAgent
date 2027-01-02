@@ -925,3 +925,25 @@ body.reviewing #dialog .thesis { display: none; }
    floating mid-manuscript with text visible underneath. */
 #board { padding-bottom: 0; }
 .tally { padding-bottom: 16px; }
+
+/* ── accounts ────────────────────────────────────────────────────────── */
+
+.rail-me { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 10px; }
+.rail-me .note { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.btn-small { padding: 3px 8px; font-size: 11px; }
+
+.hist-group { margin: 12px 0 6px; font: 600 10.5px/1.4 var(--mono); letter-spacing: .06em; text-transform: uppercase; color: #6C82A2; }
+.histrow[data-sample="1"] .hist-title::before { content: "★ "; color: #E2B556; }
+
+.replay-banner { margin: 0 0 8px; padding: 8px 10px; border-left: 3px solid var(--hedged); background: rgba(154, 107, 15, .08); font-size: 13.5px; }
+.replay-skip { margin-top: 8px; }
+
+.admin-table { width: 100%; border-collapse: collapse; font: 400 12px/1.4 var(--mono); }
+.admin-table th, .admin-table td { padding: 5px 6px; border-bottom: 1px solid var(--ink-line); text-align: left; vertical-align: middle; }
+.admin-table input { width: 4.5em; padding: 3px 4px; font: inherit; }
+.admin-table small { margin-left: 4px; opacity: .7; }
+.admin-cap { display: inline-flex; align-items: center; gap: 6px; margin: 0 12px 8px 0; font-size: 12px; }
+.admin-cap input { width: 5em; padding: 3px 4px; font: inherit; }
+@media (max-width: 640px) {
+  .admin-table { display: block; overflow-x: auto; }
+}

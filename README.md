@@ -18,17 +18,44 @@ uv sync
 uv run python -m webui.app      # http://127.0.0.1:8080 , board at /board
 ```
 
-Locally the backend also serves `../frontend`, so it is one app on one port, with no access key asked.
+Locally the backend also serves `../frontend`, so it is one app on one port. You sign in there too, against the `dev`
+Supabase project (set `SUPABASE_URL`, `SUPABASE_ANON_KEY` and `SUPABASE_SERVICE_ROLE_KEY` in `backend/.env`; see
+[`backend/supabase/README.md`](backend/supabase/README.md)).
 Every command in the rest of this README runs in `backend/`.
-Tests: `uv run pytest -q --ignore=tests/faithfulness` (the faithfulness suite calls real models).
+Tests: `uv run pytest -q --ignore=tests/faithfulness` (the faithfulness suite calls real models). They use an in-memory
+store and never touch Supabase; `uv run pytest -q -m supabase` runs the store contract and the row-level-security tests
+against a dev project.
 
 ## How the hosted halves talk
 
 - `frontend/static/config.js` holds the board API's address. The pages call it directly (`fetch` with credentials), and
   generated images load from its `/images/`.
 - The board API allows that one origin (CORS, `SCICOM_FRONTEND_ORIGINS`) and keeps every `/api` and `/images` route
-  behind an **access key** (`backend/webui/access.py`). The key is entered once per browser and kept as an HttpOnly
-  cookie for 30 days. Without a key configured, a hosted board API stays locked. A local run (loopback) has no gate.
+  behind **sign-in** (`backend/webui/auth.py`): every call carries the user's Supabase token, and image loads use an
+  HttpOnly cookie set from it. Only the page strings and the public tool manifest are open.
+
+## Accounts, storage and limits
+
+Spec: [`docs/superpowers/specs/2026-11-09-database-and-accounts-design.md`](docs/superpowers/specs/2026-11-09-database-and-accounts-design.md).
+
+- **Supabase** holds everything durable: runs (request, output, source card, recorded progress), review decisions,
+  conversations, feedback and usage in Postgres; generated images and uploaded PDFs in Storage. One database for all
+  users — every row carries its owner's `user_id`. Two projects: `dev` (your laptop) and `prod` (Railway).
+- **Roles.** `admin` (you: reads every run, no limit, Settings → Admin), `member` (invited colleagues: own runs,
+  daily limits), `demo` (an anonymous guest from "Try the demo": own runs plus the sample runs, a small lifetime limit
+  and a shared daily demo budget), `pending` (signed in but never invited: nothing). All model calls use the
+  server's own API keys; nobody's browser ever sees them.
+- **Who sees what** is decided in `api/ownership.py` (the backend uses the service-role key) and again by row-level
+  security in the database (`backend/supabase/migrations/`). Someone else's run answers 404.
+- **Limits** (`api/quota.py`) are checked and charged in one database call before any model is called.
+- **When the database is down**, nothing starts and nothing is charged; a run that finishes during an outage is kept
+  in `outputs/outbox/` and synced when the database is back — never silently dropped.
+- **The demo.** Guests get their own temporary accounts behind a Turnstile check. When the demo budget is used up,
+  the board replays the *featured sample* (set it from Settings → Admin) — its recorded steps, sped up to about 18
+  seconds, then the finished draft — without calling a model.
+- **Housekeeping.** `.github/workflows/supabase-daily.yml` keeps both projects awake and deletes guests older than a
+  week (sample runs are kept). `uv run python -m scripts.import_legacy_runs --target dev --admin-email …` moves the
+  old `outputs/jobs/*.json` history into the database (report first, `--apply` to write).
 
 ### Changing a hosted key
 
@@ -75,12 +102,11 @@ uv run python -m webui.app     # http://127.0.0.1:8080
 
   The conversation survives a redraft. "Now in English" only makes sense after
   the sentences before it.
-- The rail lists **past runs**, newest first — click one to reopen its draft,
-  ledger and flags. It reads the mirrors `api/jobs.py` already writes, so
-  history survives a restart with no extra storage. Reopening gives you the
-  original draft; review decisions are not persisted.
-  `uv run python scripts/prune_jobs.py` clears mirrors that carry no draft
-  (reports by default, deletes with `--apply`).
+- The rail lists **your past runs**, newest first, and the **sample runs** above
+  them — click one to reopen its draft, ledger, flags and conversation. Runs live
+  in the database, so history survives restarts and redeploys. Saving a review
+  stores your decisions and edited text with the run and offers the plain text
+  as a download.
 - Settings live behind one **⚙** in the rail, with tabs for models, keys and
   search — configuration you touch once should not compete with the manuscript.
 - The interface runs in **中文 or English**, switched from the toggle in the

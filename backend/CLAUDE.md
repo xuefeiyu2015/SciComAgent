@@ -36,6 +36,10 @@ fetch+extract  ->  claim ledger  ->  per-platform draft  ->  faithfulness check
 - Keep `/api` and `/mcp_server` strictly separate; `/api` must not import `/mcp_server`.
 - Style differs by platform (structure), controlled by `api/styles/*.md`.
 - Language / audience / liveliness / variety are PARAMETERS, not separate files.
+- Durable state goes through `api.store` (Supabase in prod/dev, `MemoryStore` in tests) — never new files under
+  `outputs/`. Every user-owned row carries `user_id`.
+- Who may read or act on a run is `api.ownership` (routes answer 404 otherwise); spending limits are `api.quota`,
+  charged before any model call. A `StoreUnavailable` is surfaced (503 / notice), never swallowed.
 
 ## How to collaborate
 

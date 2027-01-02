@@ -1,0 +1,44 @@
+/* The sign-in dialog (static/auth.js), shared by the overview and the board. */
+.auth-veil {
+  position: fixed; inset: 0; z-index: 9999;
+  background: rgba(15, 18, 25, .55);
+  display: grid; place-items: center; padding: 16px;
+}
+.auth-card {
+  background: #fff; color: #1b1f27;
+  width: 100%; max-width: 380px;
+  border-radius: 12px; padding: 22px 22px 18px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, .25);
+  font: 15px/1.5 system-ui, sans-serif;
+}
+.auth-card h2 { margin: 0 0 6px; font-size: 18px; }
+.auth-lead, .auth-note { margin: 0 0 14px; color: #555; font-size: 13.5px; }
+.auth-note { margin-top: 6px; font-size: 12.5px; }
+.auth-label { display: block; font-size: 13px; color: #444; }
+.auth-label input {
+  display: block; width: 100%; margin-top: 4px; padding: 9px 11px;
+  border: 1px solid #ccd; border-radius: 8px; font: inherit;
+}
+.auth-primary, .auth-demo {
+  width: 100%; margin-top: 10px; padding: 9px; border-radius: 8px;
+  font: inherit; font-weight: 600; cursor: pointer;
+}
+.auth-primary { border: 0; background: #1b1f27; color: #fff; }
+.auth-demo { border: 1px solid #1b1f27; background: #fff; color: #1b1f27; }
+.auth-or { margin: 12px 0 0; text-align: center; color: #888; font-size: 12.5px; }
+.auth-captcha:empty { display: none; }
+.auth-captcha { margin-top: 10px; }
+.auth-status { min-height: 20px; margin: 10px 0 0; color: #b42318; font-size: 13px; }
+
+/* "You are signed in as …" when the demo link is opened while signed in. */
+.auth-notice {
+  position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 1000;
+  display: flex; align-items: center; gap: 12px; max-width: min(720px, calc(100vw - 32px));
+  padding: 10px 14px; border-radius: 10px; font-size: 14px; line-height: 1.4;
+  background: #fff8e1; color: #3d2f00; border: 1px solid #f0d58a; box-shadow: 0 4px 16px rgba(0,0,0,.12);
+}
+.auth-notice button {
+  flex: none; font: inherit; cursor: pointer; border-radius: 6px; padding: 4px 10px;
+  border: 1px solid #c9a94a; background: #fff; color: inherit;
+}
+.auth-notice button:last-child { border: none; background: none; font-size: 18px; padding: 0 4px; }

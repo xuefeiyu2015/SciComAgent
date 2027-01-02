@@ -72,9 +72,9 @@ def isolated_config(tmp_path, monkeypatch):
     config_dir.mkdir(exist_ok=True)
     scratch = config_dir / "config.yaml"
     monkeypatch.setattr(config_loader, "_CONFIG_PATH", scratch)
-    config_loader.reload_config()
+    config_loader.set_overlay({})  # database settings never leak between tests
     yield scratch
-    config_loader.reload_config()
+    config_loader.set_overlay({})
 
 
 @pytest.fixture
@@ -94,9 +94,9 @@ def real_config(monkeypatch):
 @pytest.fixture(autouse=True)
 def _isolate_job_mirrors(tmp_path, monkeypatch):
     """Point every job and asset artifact at a throwaway directory for this test."""
-    monkeypatch.setattr(jobs, "_JOBS_DIR", tmp_path / "jobs")
-    monkeypatch.setattr(jobs, "_REQUESTS_DIR", tmp_path / "jobs" / "requests", raising=False)
-    monkeypatch.setattr(jobs, "_CARDS_DIR", tmp_path / "jobs" / "cards", raising=False)
+    from api import outbox
+
+    monkeypatch.setattr(outbox, "_OUTBOX_DIR", tmp_path / "outbox")
     monkeypatch.setattr(assets, "_REPO_ROOT", tmp_path, raising=False)
     monkeypatch.setattr(assets, "_IMAGES_DIR", tmp_path / "outputs" / "images", raising=False)
     yield tmp_path
@@ -114,6 +114,19 @@ def _isolate_job_mirrors(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def memory_store():
+    """Every test gets a fresh in-memory store; no test reaches Supabase."""
+    from api import store as store_mod
+    from api.store_memory import MemoryStore
+
+    previous = store_mod._STORE
+    fresh = MemoryStore()
+    store_mod.set_store(fresh)
+    yield fresh
+    store_mod.set_store(previous)
+
+
+@pytest.fixture(autouse=True)
 def _telemetry_off(monkeypatch):
     """No test sends traces or scores to Langfuse.
 
@@ -124,3 +137,73 @@ def _telemetry_off(monkeypatch):
     """
     for var in ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "TELEMETRY_ENABLED"):
         monkeypatch.delenv(var, raising=False)
+
+
+# --- users -------------------------------------------------------------------
+# One of each role, with matching profiles in the memory store, for any test
+# that needs an owner or a signed-in caller.
+
+from api.identity import Role, User  # noqa: E402
+
+MEMBER = User(id="u-member", email="member@example.org", role=Role.member)
+OTHER = User(id="u-other", email="other@example.org", role=Role.member)
+ADMIN = User(id="u-admin", email="admin@example.org", role=Role.admin)
+DEMO = User(id="u-demo", email="", role=Role.demo, is_anonymous=True)
+PENDING = User(id="u-pending", email="stranger@example.org", role=Role.pending)
+USERS = {"member": MEMBER, "other": OTHER, "admin": ADMIN, "demo": DEMO, "pending": PENDING}
+
+
+@pytest.fixture(autouse=True)
+def _seed_profiles(memory_store):
+    for user in USERS.values():
+        memory_store.update_profile(
+            user.id, email=user.email, role=user.role, is_anonymous=user.is_anonymous, created_at=1.0
+        )
+
+
+@pytest.fixture
+def member_user():
+    return MEMBER
+
+
+@pytest.fixture
+def other_user():
+    return OTHER
+
+
+@pytest.fixture
+def admin_user():
+    return ADMIN
+
+
+@pytest.fixture
+def demo_user():
+    return DEMO
+
+
+# --- signed-in callers ------------------------------------------------------------
+# A fake token verifier: "tok-<role>" is a valid token for that role's user.
+
+@pytest.fixture(autouse=True)
+def _fake_tokens():
+    import time as _time
+
+    from api import identity
+
+    def verify(token: str) -> dict:
+        role = token.removeprefix("tok-")
+        user = USERS.get(role)
+        if not token.startswith("tok-") or user is None:
+            raise identity.InvalidToken("bad token")
+        return {
+            "sub": user.id, "email": user.email, "is_anonymous": user.is_anonymous,
+            "exp": _time.time() + 3600,
+        }
+
+    identity.set_verifier(verify)
+    yield
+    identity.set_verifier(None)
+
+
+def auth_headers(role: str = "member") -> dict:
+    return {"Authorization": f"Bearer tok-{role}"}
